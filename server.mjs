@@ -1,0 +1,3644 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const APP_URI = 'ui://agent-group-chat/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+const MAX_CONCURRENCY = 4;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_DISPATCH_DEPTH = 4;
+const ADMIN_PROMPT_VERSION = 2;
+const GROUP_FORMAT_VERSION = 2;
+
+const AVATAR_COLORS = [
+  '#2563EB',
+  '#7C3AED',
+  '#0891B2',
+  '#D97706',
+  '#DC2626',
+  '#059669',
+  '#DB2777',
+  '#4F46E5',
+  '#0D9488',
+  '#EA580C',
+];
+
+const TEXT_EXTENSIONS = new Set([
+  '.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv', '.tsv',
+  '.xml', '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
+  '.py', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.go', '.rs', '.rb', '.php',
+  '.sh', '.ps1', '.bat', '.sql', '.tex', '.log', '.ini', '.conf', '.env',
+]);
+
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+};
+
+function isImageFile(fileName) {
+  const ext = path.extname(String(fileName || '')).toLowerCase();
+  return Boolean(IMAGE_MIME_BY_EXT[ext]);
+}
+
+function parseArgs(argv) {
+  let dataDir = path.join(__dirname, '.data');
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith('--data-dir=')) {
+      dataDir = arg.slice('--data-dir='.length);
+    } else if (arg === '--data-dir' && argv[i + 1]) {
+      dataDir = argv[++i];
+    }
+  }
+  return { dataDir };
+}
+
+const { dataDir } = parseArgs(process.argv.slice(2));
+fs.mkdirSync(dataDir, { recursive: true });
+const filesRootDir = path.join(dataDir, 'files');
+fs.mkdirSync(filesRootDir, { recursive: true });
+const announcementsRootDir = path.join(dataDir, 'announcements');
+fs.mkdirSync(announcementsRootDir, { recursive: true });
+const dmFilesRootDir = path.join(dataDir, 'dm_files');
+fs.mkdirSync(dmFilesRootDir, { recursive: true });
+const stateFilePath = path.join(dataDir, 'state.json');
+
+function getGroupFilesDir(groupId) {
+  const safeId = String(groupId).replace(/[^A-Za-z0-9_-]/g, '_');
+  const dir = path.join(filesRootDir, safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function getDmRootDir(dmId) {
+  const safeId = String(dmId).replace(/[^A-Za-z0-9_-]/g, '_');
+  const dir = path.join(dmFilesRootDir, safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function getDmSessionFilesDir(dmId, sessionId) {
+  const safeDm = String(dmId).replace(/[^A-Za-z0-9_-]/g, '_');
+  const safeSess = String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_');
+  const dir = path.join(dmFilesRootDir, safeDm, safeSess);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function getGroupAnnouncementDir(groupId) {
+  const safeId = String(groupId).replace(/[^A-Za-z0-9_-]/g, '_');
+  const dir = path.join(announcementsRootDir, safeId);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function syncAnnouncementFileToDisk(group) {
+  const dir = getGroupAnnouncementDir(group.id);
+  const mdPath = path.join(dir, 'AGENTS.md');
+  const text = (group.announcement || '').trim();
+  if (text) {
+    fs.writeFileSync(mdPath, text + '\n', 'utf8');
+  } else if (fs.existsSync(mdPath)) {
+    try {
+      fs.unlinkSync(mdPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function sanitizeFileName(rawName, defaultExt = '.md') {
+  let base = path.basename(String(rawName || '').trim());
+  base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\.+/, '');
+  if (!base) {
+    base = `note_${Date.now()}${defaultExt}`;
+  }
+  return base.slice(0, 120);
+}
+
+function isTextFile(fileName) {
+  const ext = path.extname(fileName || '').toLowerCase();
+  return TEXT_EXTENSIONS.has(ext);
+}
+
+function extractAutoSummary(fileName, textContent) {
+  if (!textContent) {
+    const ext = path.extname(fileName).toLowerCase().replace('.', '').toUpperCase();
+    return ext ? `${ext} 文件` : '群文件';
+  }
+  const stripped = textContent
+    .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+    .replace(/```[\s\S]*?```/g, ' ');
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim())
+    .filter((l) => l.length > 0);
+  const joined = lines.slice(0, 2).join('；');
+  if (!joined) return 'Markdown 文档';
+  return joined.length > 80 ? joined.slice(0, 79) + '…' : joined;
+}
+
+function resolveAgyBinary() {
+  const candidates = [
+    process.env.AGY_BIN,
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
+      : null,
+    path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+    path.join(os.homedir(), '.local', 'bin', 'agy'),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return 'agy';
+}
+
+function hashColor(name) {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
+
+function makeAvatarText(name, explicitAvatar) {
+  if (explicitAvatar && explicitAvatar.trim()) {
+    return explicitAvatar.trim().slice(0, 2);
+  }
+  const clean = name.replace(/[-_]+/g, ' ').trim();
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (parts[0][0] + parts[1][0]).toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase() || 'AI';
+}
+
+function parseFrontmatter(rawText) {
+  const match = rawText.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!match) {
+    return { meta: {}, body: rawText.trim() };
+  }
+  const yamlBlock = match[1];
+  const body = match[2].trim();
+  const meta = {};
+  const lines = yamlBlock.split(/\r?\n/);
+  let currentKey = null;
+  for (const line of lines) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (kv) {
+      currentKey = kv[1];
+      let val = kv[2].trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (val === '>-' || val === '|' || val === '>') {
+        meta[currentKey] = '';
+      } else {
+        meta[currentKey] = val;
+      }
+    } else if (currentKey && /^\s+/.test(line)) {
+      meta[currentKey] = (meta[currentKey] ? meta[currentKey] + ' ' : '') + line.trim();
+    }
+  }
+  return { meta, body };
+}
+
+function collectAgentFiles(dirPath, sourceLabel, results) {
+  if (!dirPath || !fs.existsSync(dirPath)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    let filePath = null;
+    let fallbackName = null;
+    if (entry.isFile() && entry.name.endsWith('.md')) {
+      filePath = path.join(dirPath, entry.name);
+      fallbackName = entry.name.slice(0, -3);
+    } else if (entry.isDirectory()) {
+      const nested = path.join(dirPath, entry.name, 'agent.md');
+      if (fs.existsSync(nested)) {
+        filePath = nested;
+        fallbackName = entry.name;
+      }
+    }
+    if (!filePath) continue;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const { meta, body } = parseFrontmatter(raw);
+      const name = (meta.name || fallbackName || '').trim();
+      if (!name) continue;
+      results.push({
+        name,
+        description: (meta.description || '').trim(),
+        avatarText: makeAvatarText(name, meta.avatar),
+        avatarColor:
+          meta.color && /^#[0-9a-fA-F]{3,8}$/.test(meta.color) ? meta.color : hashColor(name),
+        source: sourceLabel,
+        filePath,
+        mainAgent: meta.mainAgent === 'true',
+        body,
+      });
+    } catch {
+      // skip unreadable file
+    }
+  }
+}
+
+function scanCustomAgents() {
+  const collected = [];
+  const homeDir = os.homedir();
+  const cwd = process.cwd();
+
+  collectAgentFiles(path.join(cwd, '.agents', 'agents'), 'workspace', collected);
+  collectAgentFiles(path.join(homeDir, '.gemini', 'config', 'agents'), 'global', collected);
+
+  const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+  if (fs.existsSync(pluginsDir)) {
+    try {
+      for (const pEntry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (!pEntry.isDirectory()) continue;
+        collectAgentFiles(
+          path.join(pluginsDir, pEntry.name, 'agents'),
+          `plugin:${pEntry.name}`,
+          collected,
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const seen = new Map();
+  for (const agent of collected) {
+    if (!seen.has(agent.name)) {
+      seen.set(agent.name, agent);
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function validateWorkspaceDir(rawDir) {
+  const trimmed = String(rawDir || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+  if (!trimmed) return '';
+  const resolved = path.resolve(trimmed);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`工作区目录不存在：${resolved}`);
+  }
+  const stat = fs.statSync(resolved);
+  if (!stat.isDirectory()) {
+    throw new Error(`该路径不是文件夹：${resolved}`);
+  }
+  return resolved;
+}
+
+function revealInFileExplorer(targetPath, selectFile = true) {
+  const resolved = path.resolve(targetPath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`路径不存在：${resolved}`);
+  }
+  if (process.platform === 'win32') {
+    if (selectFile) {
+      const child = spawn('explorer.exe', [`/select,"${resolved.replace(/"/g, '')}"`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsVerbatimArguments: true,
+      });
+      child.unref();
+    } else {
+      const child = spawn('explorer.exe', [resolved], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+    }
+    return resolved;
+  }
+  if (process.platform === 'darwin') {
+    const child = spawn('open', selectFile ? ['-R', resolved] : [resolved], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return resolved;
+  }
+  const dirToOpen = selectFile ? path.dirname(resolved) : resolved;
+  const child = spawn('xdg-open', [dirToOpen], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+  return resolved;
+}
+
+function openFileInEditor(targetPath) {
+  const resolved = path.resolve(targetPath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`文件不存在：${resolved}`);
+  }
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const editorCandidates = [
+      path.join(localAppData, 'Programs', 'Microsoft VS Code', 'bin', 'code.cmd'),
+      path.join(localAppData, 'Programs', 'cursor', 'resources', 'app', 'bin', 'cursor.cmd'),
+    ];
+    const cmdEditor = editorCandidates.find((p) => fs.existsSync(p));
+    if (cmdEditor) {
+      const child = spawn('cmd.exe', ['/c', cmdEditor, resolved], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+      return resolved;
+    }
+    const child = spawn('notepad.exe', [resolved], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return resolved;
+  }
+  if (process.platform === 'darwin') {
+    const child = spawn('open', [resolved], { detached: true, stdio: 'ignore' });
+    child.unref();
+    return resolved;
+  }
+  const child = spawn('xdg-open', [resolved], { detached: true, stdio: 'ignore' });
+  child.unref();
+  return resolved;
+}
+
+function pickFolderDialog(initialDir = '') {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') {
+      resolve({ canceled: true, path: '', error: '当前仅支持 Windows 系统文件夹选择器，请手动输入路径。' });
+      return;
+    }
+    const safeInit =
+      initialDir && fs.existsSync(initialDir) ? path.resolve(initialDir).replace(/'/g, "''") : '';
+    const psScript = `
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = 'Manual'
+$owner.Location = New-Object System.Drawing.Point(-32000, -32000)
+$owner.Size = New-Object System.Drawing.Size(1, 1)
+$owner.ShowInTaskbar = $false
+$owner.Show()
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择工作区文件夹'
+$dlg.ShowNewFolderButton = $true
+${safeInit ? `$dlg.SelectedPath = '${safeInit}'` : ''}
+$res = $dlg.ShowDialog($owner)
+$owner.Close()
+$owner.Dispose()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+  Write-Output $dlg.SelectedPath
+}
+`;
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-Command', psScript],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      resolve({ canceled: true, path: '', error: err.message });
+    });
+    child.on('close', () => {
+      const picked = stdout.trim();
+      if (picked && fs.existsSync(picked)) {
+        resolve({ canceled: false, path: picked });
+      } else {
+        resolve({ canceled: true, path: '', error: stderr.trim() || '' });
+      }
+    });
+  });
+}
+
+function makeNewGroup(name = 'Agent 群聊', workspaceDir = '') {
+  const now = Date.now();
+  return {
+    id: `g_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    name: name.trim() || 'Agent 群聊',
+    workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
+    announcement: '',
+    announcementVersion: 0,
+    createdAt: now,
+    updatedAt: now,
+    unreadCount: 0,
+    members: [],
+    messages: [],
+    files: [],
+    pendingReviews: [],
+  };
+}
+
+function formatGroupHistoryForDm(group) {
+  const relevant = (group.messages || []).filter(
+    (m) => m.role === 'user' || m.role === 'agent',
+  );
+  if (relevant.length === 0) return '';
+  return relevant
+    .slice(-150)
+    .map((m) => {
+      const who = m.role === 'user' ? '用户' : m.sender;
+      const imgNote =
+        Array.isArray(m.images) && m.images.length > 0
+          ? ` [发送了图片: ${m.images.map((img) => `${img.name}（${img.summary || '图片'}）`).join('、')}]`
+          : '';
+      const attachNote =
+        Array.isArray(m.attachments) && m.attachments.length > 0
+          ? ` [附文件: ${m.attachments.map((a) => `${a.name}（${a.summary || '无概要'}）`).join('、')}]`
+          : '';
+      return `${who}: ${m.text || ''}${imgNote}${attachNote}`.trim();
+    })
+    .join('\n\n');
+}
+
+function formatGroupFilesNoteForDm(group) {
+  const validFiles = (group.files || []).filter((f) => f.path && fs.existsSync(f.path));
+  if (validFiles.length === 0) return '';
+  const rows = validFiles.map(
+    (f, i) =>
+      `${i + 1}. ${f.name} — 概要：${f.summary || '无'}（上传者：${f.uploader}，路径：${f.path}）`,
+  );
+  return `【原群聊中的参考文件（如有需要可按需读取）】\n${rows.join('\n')}`;
+}
+
+function makeNewDmSession({
+  title = '新对话',
+  mode = 'standalone',
+  sourceGroup = null,
+  workspaceDir = '',
+} = {}) {
+  const now = Date.now();
+  const session = {
+    id: `s_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title: String(title || '新对话').trim() || '新对话',
+    mode: mode === 'from_group' ? 'from_group' : 'standalone',
+    workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
+    seenWorkspaceDir: '',
+    sourceGroupId: null,
+    sourceGroupName: '',
+    sourceGroupMsgCount: 0,
+    sourceGroupAnnVer: 0,
+    seededAnnouncement: '',
+    seededGroupTranscript: '',
+    seededGroupFilesNote: '',
+    conversationId: null,
+    fallbackMode: false,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    files: [],
+  };
+  if (mode === 'from_group' && sourceGroup) {
+    session.sourceGroupId = sourceGroup.id;
+    session.sourceGroupName = sourceGroup.name || '群聊';
+    session.workspaceDir = (sourceGroup.workspaceDir || '').trim();
+    session.sourceGroupMsgCount = (sourceGroup.messages || []).length;
+    session.sourceGroupAnnVer = Number(sourceGroup.announcementVersion) || 0;
+    session.seededAnnouncement = (sourceGroup.announcement || '').trim();
+    session.seededGroupTranscript = formatGroupHistoryForDm(sourceGroup);
+    session.seededGroupFilesNote = formatGroupFilesNoteForDm(sourceGroup);
+    session.title = `来自「${session.sourceGroupName}」`;
+    const wsNote = session.workspaceDir ? `，已继承群工作区` : '';
+    session.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'system',
+      sender: 'system',
+      text: `已从群聊「${session.sourceGroupName}」进入私聊（将在首条消息时自动注入该群历史聊天记录与群公告${wsNote}，不带群聊规范）`,
+      timestamp: now,
+    });
+  }
+  return session;
+}
+
+function makeNewDm(agentDef, initialSessionOptions = {}) {
+  const now = Date.now();
+  const firstSession = makeNewDmSession(initialSessionOptions);
+  return {
+    id: `dm_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    agentName: agentDef.name,
+    description: agentDef.description || '',
+    avatarText: agentDef.avatarText || makeAvatarText(agentDef.name),
+    avatarColor: agentDef.avatarColor || hashColor(agentDef.name),
+    source: agentDef.source || 'global',
+    createdAt: now,
+    updatedAt: now,
+    unreadCount: 0,
+    activeSessionId: firstSession.id,
+    sessions: [firstSession],
+  };
+}
+
+function normalizeDmSession(s) {
+  const now = Date.now();
+  return {
+    id: s?.id || `s_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title: typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : '新对话',
+    mode: s?.mode === 'from_group' ? 'from_group' : 'standalone',
+    workspaceDir: typeof s?.workspaceDir === 'string' ? s.workspaceDir : '',
+    seenWorkspaceDir: typeof s?.seenWorkspaceDir === 'string' ? s.seenWorkspaceDir : '',
+    sourceGroupId: s?.sourceGroupId || null,
+    sourceGroupName: typeof s?.sourceGroupName === 'string' ? s.sourceGroupName : '',
+    sourceGroupMsgCount: Number(s?.sourceGroupMsgCount) || 0,
+    sourceGroupAnnVer: Number(s?.sourceGroupAnnVer) || 0,
+    seededAnnouncement: typeof s?.seededAnnouncement === 'string' ? s.seededAnnouncement : '',
+    seededGroupTranscript:
+      typeof s?.seededGroupTranscript === 'string' ? s.seededGroupTranscript : '',
+    seededGroupFilesNote:
+      typeof s?.seededGroupFilesNote === 'string' ? s.seededGroupFilesNote : '',
+    conversationId: s?.conversationId || null,
+    fallbackMode: Boolean(s?.fallbackMode),
+    createdAt: s?.createdAt || now,
+    updatedAt: s?.updatedAt || s?.createdAt || now,
+    messages: Array.isArray(s?.messages) ? s.messages : [],
+    files: Array.isArray(s?.files) ? s.files : [],
+  };
+}
+
+function normalizeDm(d) {
+  const now = Date.now();
+  const rawSessions = Array.isArray(d?.sessions) && d.sessions.length > 0
+    ? d.sessions.map(normalizeDmSession)
+    : [makeNewDmSession()];
+  const activeSessionId = rawSessions.some((s) => s.id === d?.activeSessionId)
+    ? d.activeSessionId
+    : rawSessions[0].id;
+  return {
+    id: d?.id || `dm_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    agentName: String(d?.agentName || '').trim(),
+    description: typeof d?.description === 'string' ? d.description : '',
+    avatarText: d?.avatarText || makeAvatarText(d?.agentName || 'AI'),
+    avatarColor: d?.avatarColor || hashColor(d?.agentName || 'AI'),
+    source: d?.source || 'global',
+    createdAt: d?.createdAt || now,
+    updatedAt: d?.updatedAt || d?.createdAt || now,
+    unreadCount: Number(d?.unreadCount) || 0,
+    activeSessionId,
+    sessions: rawSessions,
+  };
+}
+
+function loadState() {
+  try {
+    if (fs.existsSync(stateFilePath)) {
+      const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+      const dms = Array.isArray(parsed.dms)
+        ? parsed.dms.map(normalizeDm).filter((d) => d.agentName)
+        : [];
+      if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
+        const groups = parsed.groups.map((g) => ({
+          id: g.id || `g_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          name: g.name || 'Agent 群聊',
+          workspaceDir: typeof g.workspaceDir === 'string' ? g.workspaceDir : '',
+          announcement: typeof g.announcement === 'string' ? g.announcement : '',
+          announcementVersion: Number(g.announcementVersion) || 0,
+          createdAt: g.createdAt || Date.now(),
+          updatedAt: g.updatedAt || g.createdAt || Date.now(),
+          unreadCount: Number(g.unreadCount) || 0,
+          members: Array.isArray(g.members) ? g.members : [],
+          messages: Array.isArray(g.messages) ? g.messages : [],
+          files: Array.isArray(g.files) ? g.files : [],
+          pendingReviews: Array.isArray(g.pendingReviews) ? g.pendingReviews : [],
+        }));
+        const activeGroupId = groups.some((g) => g.id === parsed.activeGroupId)
+          ? parsed.activeGroupId
+          : groups[0].id;
+        const activeDmId = dms.some((d) => d.id === parsed.activeDmId)
+          ? parsed.activeDmId
+          : dms[0]?.id || null;
+        const activeChatType =
+          parsed.activeChatType === 'dm' && activeDmId ? 'dm' : 'group';
+        return { activeChatType, activeGroupId, activeDmId, groups, dms };
+      }
+      if (Array.isArray(parsed.members) || Array.isArray(parsed.messages)) {
+        const g = makeNewGroup('Agent 群聊');
+        g.members = Array.isArray(parsed.members) ? parsed.members : [];
+        g.messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+        const lastMsg = g.messages[g.messages.length - 1];
+        if (lastMsg?.timestamp) g.updatedAt = lastMsg.timestamp;
+        return {
+          activeChatType: 'group',
+          activeGroupId: g.id,
+          activeDmId: null,
+          groups: [g],
+          dms,
+        };
+      }
+    }
+  } catch {
+    // start fresh on corrupt state
+  }
+  const initial = makeNewGroup('Agent 群聊');
+  return {
+    activeChatType: 'group',
+    activeGroupId: initial.id,
+    activeDmId: null,
+    groups: [initial],
+    dms: [],
+  };
+}
+
+let state = loadState();
+
+function saveState() {
+  const tmpPath = stateFilePath + '.tmp';
+  fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmpPath, stateFilePath);
+}
+
+function getGroup(groupId) {
+  if (groupId) {
+    const found = state.groups.find((g) => g.id === groupId);
+    if (found) return found;
+  }
+  let active = state.groups.find((g) => g.id === state.activeGroupId);
+  if (!active) {
+    if (state.groups.length === 0) {
+      const fresh = makeNewGroup('Agent 群聊');
+      state.groups.push(fresh);
+    }
+    active = state.groups[0];
+    state.activeGroupId = active.id;
+  }
+  if (!Array.isArray(active.files)) active.files = [];
+  if (!Array.isArray(active.pendingReviews)) active.pendingReviews = [];
+  return active;
+}
+
+function upsertGroupFile(group, { name, buffer, summary, uploader }) {
+  const dir = getGroupFilesDir(group.id);
+  const safeName = sanitizeFileName(name, '.md');
+  const fullPath = path.join(dir, safeName);
+  fs.writeFileSync(fullPath, buffer);
+
+  const textForSummary = isTextFile(safeName) ? buffer.toString('utf8') : '';
+  const finalSummary =
+    (summary && String(summary).trim()) || extractAutoSummary(safeName, textForSummary);
+
+  const now = Date.now();
+  const existing = group.files.find((f) => f.name === safeName);
+  if (existing) {
+    existing.path = fullPath;
+    existing.summary = finalSummary;
+    existing.uploader = uploader;
+    existing.size = buffer.length;
+    existing.uploadedAt = now;
+    return existing;
+  }
+
+  const record = {
+    id: `f_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    name: safeName,
+    path: fullPath,
+    summary: finalSummary,
+    uploader,
+    size: buffer.length,
+    uploadedAt: now,
+  };
+  group.files.unshift(record);
+  return record;
+}
+
+function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
+  const dir = getGroupFilesDir(group.id);
+  const added = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return added;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const fullPath = path.join(dir, entry.name);
+    let stat;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      continue;
+    }
+    const prevMtime = knownFileMtimes.get(entry.name);
+    if (prevMtime !== undefined && prevMtime === stat.mtimeMs) continue;
+
+    // Newly created or modified directly on disk by the agent
+    let summary = '';
+    if (isTextFile(entry.name)) {
+      try {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        const { meta, body } = parseFrontmatter(raw);
+        summary = (meta.summary || meta.description || '').trim() || extractAutoSummary(entry.name, body);
+      } catch {
+        summary = '群文件';
+      }
+    } else {
+      summary = extractAutoSummary(entry.name, '');
+    }
+
+    const now = Date.now();
+    let record = group.files.find((f) => f.name === entry.name);
+    if (record) {
+      record.path = fullPath;
+      record.size = stat.size;
+      record.summary = summary;
+      record.uploader = uploaderName;
+      record.uploadedAt = now;
+    } else {
+      record = {
+        id: `f_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        name: entry.name,
+        path: fullPath,
+        summary,
+        uploader: uploaderName,
+        size: stat.size,
+        uploadedAt: now,
+      };
+      group.files.unshift(record);
+    }
+    added.push(record);
+  }
+  return added;
+}
+
+function snapshotDirMtimes(groupId) {
+  const dir = getGroupFilesDir(groupId);
+  const map = new Map();
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const stat = fs.statSync(path.join(dir, entry.name));
+      map.set(entry.name, stat.mtimeMs);
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+function extractGroupFileBlocks(responseText) {
+  const extracted = [];
+  const regex = /<group_file\s+([^>]+)>([\s\S]*?)<\/group_file>/gi;
+  const cleaned = responseText.replace(regex, (_, attrsStr, content) => {
+    const nameMatch = attrsStr.match(/name\s*=\s*["']([^"']+)["']/i);
+    const summaryMatch = attrsStr.match(/summary\s*=\s*["']([^"']+)["']/i);
+    let fileName = (nameMatch?.[1] || '').trim();
+    if (fileName && !path.extname(fileName)) {
+      fileName += '.md';
+    }
+    extracted.push({
+      name: fileName || `detail_${Date.now()}.md`,
+      summary: (summaryMatch?.[1] || '').trim(),
+      content: content.replace(/^\r?\n/, '').replace(/\r?\n$/, '') + '\n',
+    });
+    return '';
+  });
+  return {
+    cleanedText: cleaned.trim(),
+    extractedFiles: extracted,
+  };
+}
+
+// Per-group pending agents: Map<groupId, Set<agentName>>
+const pendingByGroup = new Map();
+const agentQueues = new Map();
+// Per-DM-session pending keys: Set<`${dmId}::${sessionId}`>
+const pendingDmSessions = new Set();
+const dmSessionQueues = new Map();
+let activeGlobalRuns = 0;
+const globalWaiters = [];
+
+function getDm(dmId) {
+  if (!Array.isArray(state.dms)) state.dms = [];
+  if (dmId) {
+    const found = state.dms.find((d) => d.id === dmId);
+    if (found) return found;
+  }
+  if (state.activeDmId) {
+    const found = state.dms.find((d) => d.id === state.activeDmId);
+    if (found) return found;
+  }
+  return state.dms[0] || null;
+}
+
+function getDmSession(dm, sessionId) {
+  if (!dm) return null;
+  if (!Array.isArray(dm.sessions) || dm.sessions.length === 0) {
+    const fresh = makeNewDmSession();
+    dm.sessions = [fresh];
+    dm.activeSessionId = fresh.id;
+  }
+  if (sessionId) {
+    const found = dm.sessions.find((s) => s.id === sessionId);
+    if (found) return found;
+  }
+  const active = dm.sessions.find((s) => s.id === dm.activeSessionId) || dm.sessions[0];
+  dm.activeSessionId = active.id;
+  if (!Array.isArray(active.files)) active.files = [];
+  if (!Array.isArray(active.messages)) active.messages = [];
+  return active;
+}
+
+function isDmSessionPending(dmId, sessionId) {
+  return pendingDmSessions.has(`${dmId}::${sessionId}`);
+}
+
+function isDmPending(dmId) {
+  const prefix = `${dmId}::`;
+  for (const key of pendingDmSessions) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function getPendingSet(groupId) {
+  let set = pendingByGroup.get(groupId);
+  if (!set) {
+    set = new Set();
+    pendingByGroup.set(groupId, set);
+  }
+  return set;
+}
+
+function hasAnyPending() {
+  if (pendingDmSessions.size > 0) return true;
+  for (const set of pendingByGroup.values()) {
+    if (set.size > 0) return true;
+  }
+  return false;
+}
+
+async function acquireSlot() {
+  if (activeGlobalRuns < MAX_CONCURRENCY) {
+    activeGlobalRuns++;
+    return;
+  }
+  await new Promise((resolve) => globalWaiters.push(resolve));
+  activeGlobalRuns++;
+}
+
+function releaseSlot() {
+  activeGlobalRuns = Math.max(0, activeGlobalRuns - 1);
+  const next = globalWaiters.shift();
+  if (next) next();
+}
+
+function enqueueForAgent(groupId, agentName, taskFn) {
+  const key = `${groupId}::${agentName}`;
+  const prev = agentQueues.get(key) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const pSet = getPendingSet(groupId);
+      pSet.add(agentName);
+      try {
+        await acquireSlot();
+        try {
+          await taskFn();
+        } finally {
+          releaseSlot();
+        }
+      } finally {
+        pSet.delete(agentName);
+      }
+    });
+  agentQueues.set(key, next);
+  return next;
+}
+
+function enqueueForDmSession(dmId, sessionId, taskFn) {
+  const key = `${dmId}::${sessionId}`;
+  const prev = dmSessionQueues.get(key) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      pendingDmSessions.add(key);
+      try {
+        await acquireSlot();
+        try {
+          await taskFn();
+        } finally {
+          releaseSlot();
+        }
+      } finally {
+        pendingDmSessions.delete(key);
+      }
+    });
+  dmSessionQueues.set(key, next);
+  return next;
+}
+
+function execAgy(agyBin, args, options = {}) {
+  return new Promise((resolve) => {
+    const spawnOpts = {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: process.env,
+    };
+    if (options.cwd && fs.existsSync(options.cwd)) {
+      spawnOpts.cwd = options.cwd;
+    }
+    const child = spawn(agyBin, args, spawnOpts);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      resolve({ code: -1, stdout, stderr: err.message });
+    });
+    child.on('close', (code) => {
+      resolve({ code: code ?? -1, stdout, stderr });
+    });
+  });
+}
+
+function parseAgyJsonOutput(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const candidate = line.trim();
+      if (candidate.startsWith('{') && candidate.endsWith('}')) {
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          // continue
+        }
+      }
+    }
+    return null;
+  }
+}
+
+function formatGroupFilesIndex(group) {
+  const filesDir = getGroupFilesDir(group.id);
+  const validFiles = (group.files || []).filter((f) => f.path && fs.existsSync(f.path));
+  if (validFiles.length === 0) {
+    return `【当前群文件列表】暂无文件（群文件目录：${filesDir}）。`;
+  }
+  const rows = validFiles.map(
+    (f, i) =>
+      `${i + 1}. ${f.name} — 概要：${f.summary || '无'}（上传者：${f.uploader}，路径：${f.path}）`,
+  );
+  return `【当前群文件列表（可按需使用读文件工具读取对应路径）】\n${rows.join('\n')}`;
+}
+
+function resolveLocalImagePath(rawPath, groupFilesDir, workspaceDir = '') {
+  if (!rawPath) return null;
+  let cleaned = String(rawPath).trim().replace(/^["']|["']$/g, '');
+  if (!cleaned || /^https?:\/\//i.test(cleaned) || /^data:/i.test(cleaned)) {
+    return null;
+  }
+  if (/^file:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^file:\/+/i, '');
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // keep raw
+    }
+    if (process.platform !== 'win32' && !cleaned.startsWith('/')) {
+      cleaned = '/' + cleaned;
+    }
+  }
+  cleaned = cleaned.replace(/#L\d+(?:-L?\d+)?$/i, '');
+
+  const candidates = [];
+  if (path.isAbsolute(cleaned)) {
+    candidates.push(cleaned);
+  } else {
+    if (workspaceDir) candidates.push(path.resolve(workspaceDir, cleaned));
+    if (groupFilesDir) candidates.push(path.resolve(groupFilesDir, cleaned));
+    candidates.push(path.resolve(process.cwd(), cleaned));
+  }
+
+  for (const cand of candidates) {
+    try {
+      if (isImageFile(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return path.resolve(cand);
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+function parseOrderedReplySegments(text, groupFilesDir, workspaceDir = '') {
+  const input = String(text || '');
+  const segments = [];
+  // Match <send_image .../>, <send_image ...></send_image>, <split/>, <split>, or Markdown image ![alt](src)
+  const tokenRegex =
+    /<send_image\s+([^>]+?)(?:\/>|><\/send_image>)|<split\s*\/?>|!\[([^\]]*)\]\(([^)\s]+)\)/gi;
+
+  let cursor = 0;
+  let match;
+  let pendingText = '';
+
+  const flushText = () => {
+    const trimmed = pendingText.trim();
+    if (trimmed) {
+      segments.push({ type: 'text', text: trimmed });
+    }
+    pendingText = '';
+  };
+
+  while ((match = tokenRegex.exec(input)) !== null) {
+    pendingText += input.slice(cursor, match.index);
+    cursor = match.index + match[0].length;
+
+    if (match[1] !== undefined) {
+      // <send_image ...>
+      const attrs = match[1];
+      const pathMatch = attrs.match(/(?:path|src|file)\s*=\s*["']([^"']+)["']/i);
+      const nameMatch = attrs.match(/name\s*=\s*["']([^"']+)["']/i);
+      const summaryMatch = attrs.match(/(?:summary|alt|caption)\s*=\s*["']([^"']+)["']/i);
+      const resolved = resolveLocalImagePath(pathMatch?.[1], groupFilesDir, workspaceDir);
+      if (resolved) {
+        flushText();
+        segments.push({
+          type: 'image',
+          resolvedPath: resolved,
+          name: (nameMatch?.[1] || '').trim(),
+          summary: (summaryMatch?.[1] || '').trim(),
+        });
+      }
+    } else if (match[3] !== undefined) {
+      // Markdown image ![alt](src)
+      const resolved = resolveLocalImagePath(match[3], groupFilesDir, workspaceDir);
+      if (resolved) {
+        flushText();
+        segments.push({
+          type: 'image',
+          resolvedPath: resolved,
+          name: '',
+          summary: (match[2] || '').trim(),
+        });
+      } else {
+        // Not a local existing image file -> keep original markdown text
+        pendingText += match[0];
+      }
+    } else {
+      // <split/>
+      flushText();
+    }
+  }
+
+  pendingText += input.slice(cursor);
+  flushText();
+  return segments;
+}
+
+function buildIncrementalPrompt(
+  group,
+  member,
+  newMessages,
+  includeFallbackSystemPrompt,
+  agentDef,
+  reviewContext = null,
+) {
+  const memberNames = group.members.map((m) => m.name).join(', ');
+  const transcript = newMessages
+    .map((m) => {
+      const who = m.role === 'user' ? '用户' : m.sender;
+      const imgNote =
+        Array.isArray(m.images) && m.images.length > 0
+          ? ` [发送了图片: ${m.images.map((img) => `${img.name}（${img.summary || '图片'}）`).join('、')}]`
+          : '';
+      const attachNote =
+        Array.isArray(m.attachments) && m.attachments.length > 0
+          ? ` [附群文件: ${m.attachments.map((a) => `${a.name}（${a.summary}）`).join('、')}]`
+          : '';
+      return `${who}: ${m.text || ''}${imgNote}${attachNote}`.trim();
+    })
+    .join('\n\n');
+
+  const filesIndex = formatGroupFilesIndex(group);
+  const announcementText = (group.announcement || '').trim();
+  const announcementVer = Number(group.announcementVersion) || 0;
+  const memberSeenVer = Number(member.seenAnnouncementVersion) || 0;
+  const isAdmin = Boolean(member.isAdmin);
+  const seenAdminStatus = member.seenAdminStatus;
+  const seenAdminPromptVersion = Number(member.seenAdminPromptVersion) || 0;
+  const seenGroupFormatVersion = Number(member.seenGroupFormatVersion) || 0;
+  const lines = [];
+
+  const adminPromptBlock = `【群管理员权限与验收规范】
+你是本群的群管理员，拥有通过 @角色名 向其他群成员分派任务并验收成果的权限：
+1. 分派任务：当任务需要其他群成员协助时，在群聊回复中直接通过 @角色名（必须是当前群成员列表中的名称）唤起对方并说明明确任务目标；必要时把详细要求写入群文件再 @ 对方按需查看。
+2. 自动验收：仅当你主动 @ 某成员分派任务后，对方回复时会再次自动唤起你进行成果检验（必要时请按需读取对方上传的群文件）。
+3. 验收通过时：在群里简短回复一句确认（如“好的”“收到，没问题”等）；若后续还有新步骤需要其他成员接力，可直接在本次回复中继续 @ 下一个成员派活；若无需继续派活，则不要 @ 任何人。
+4. 验收未通过时：简短指出问题所在，并先询问用户的看法，等待用户决定如何处理；此时不要 @ 任何 AI 成员，不要私自反复打回造成循环。
+5. 克制使用：不需要他人继续处理时切勿随意 @ 其他成员。`;
+
+  if (!member.conversationId) {
+    if (includeFallbackSystemPrompt && agentDef?.body) {
+      lines.push(`以下是你的角色设定，请严格遵守：\n${agentDef.body}\n---`);
+    }
+    if (announcementText) {
+      lines.push(
+        `【群公告 / 项目级 AGENTS.md（常驻项目背景与约束，请严格遵循）】\n${announcementText}\n---`,
+      );
+    }
+    lines.push(
+      `你正在一个名为「${group.name}」的多 Agent 群聊中。你的名字是 "${member.name}"，当前群里的 AI 成员有：${memberNames}。
+
+【群聊默认沟通规范】
+1. 你在群聊中的发言务必尽量简短、易懂，就像日常同事在群里沟通一样（通常 1～4 句话讲清核心结论或观点即可），不要在群消息里贴大段长文。
+2. 如果需要额外补充细节（如完整方案、长代码、详细分析、逐条审查意见等），请在「群文件」中添加 .md 格式文件并写一句简短概要。添加方式是在你简短发言的末尾附上如下标签（系统会自动保存为群文件并向全群展示，不会把长文直接刷屏到气泡里）：
+<group_file name="文件名.md" summary="简短概要（一句话说明里面有哪些细节）">
+完整的 Markdown 详细内容……
+</group_file>
+3. 分多条气泡发送（区分层次）：如果你想把回复分成多个独立气泡发出来（例如先说结论、再另起一个气泡提建议或追问），可以在分段处插入 <split/> 标签，系统会按顺序拆成多条气泡发出；不需要分层时直接回复即可。
+4. 发送图片：如果你生成了图片（如使用生图工具、绘图脚本或写入 SVG）或想把本地图片发到群里展示，在回复中插入如下标签：
+<send_image path="本地图片路径" summary="图片简短说明"/>
+系统会把图片直接渲染到聊天框中并自动归档到「群文件」。多张图或图文分层可直接按顺序写多个 <send_image .../> 与文字/<split/>。
+5. 下方会列出当前群文件的名称、概要与本地路径。当你判断需要查看某个文件的详细内容时，请使用读文件工具按需读取对应路径；不需要时不必读取。
+6. 直接以你的角色身份自然回复，不要输出多余的元说明。`,
+    );
+    if (isAdmin) {
+      lines.push(adminPromptBlock);
+    }
+  } else {
+    if (memberSeenVer !== announcementVer) {
+      if (announcementText) {
+        lines.push(
+          `【群公告 / 项目级 AGENTS.md 已更新，请按以下最新项目背景与约束执行】\n${announcementText}\n---`,
+        );
+      } else {
+        lines.push('【群公告 / 项目级 AGENTS.md 已清空】');
+      }
+    }
+    if (seenGroupFormatVersion < GROUP_FORMAT_VERSION) {
+      lines.push(
+        `【群聊消息能力更新】
+- 如需把回复按层次分成多个独立气泡发送，可在分段处插入 <split/> 标签。
+- 如需发送图片并在聊天框中直接展示（同时自动存入群文件），可插入 <send_image path="本地图片路径" summary="简短说明"/>。`,
+      );
+    }
+    const currentWs = (group.workspaceDir || '').trim();
+    const seenWs = (member.seenWorkspaceDir || '').trim();
+    if (currentWs !== seenWs) {
+      lines.push(
+        currentWs
+          ? `【群工作区已更新】本群的项目工作区目录已设为：${currentWs}（请在此目录下读写项目文件与执行命令）。`
+          : `【群工作区已恢复默认】当前使用默认工作区目录：${process.cwd()}。`,
+      );
+    }
+    if (seenAdminStatus !== isAdmin || (isAdmin && seenAdminPromptVersion !== ADMIN_PROMPT_VERSION)) {
+      if (isAdmin) {
+        lines.push(`【群身份 / 管理员规范更新】\n${adminPromptBlock}`);
+      } else {
+        lines.push('【群身份变更】你已被取消群管理员身份，目前仅为普通群成员（无权通过 @ 唤起其他成员）。');
+      }
+    }
+    if (reviewContext && Array.isArray(reviewContext.assignees) && reviewContext.assignees.length > 0) {
+      lines.push(
+        `【任务验收提醒】你此前分派任务的成员（${reviewContext.assignees.join('、')}）已提交回复。请检验其工作成果（如有需要请按需读取对方上传的群文件）：若通过，简短回复确认并根据需要决定是否继续 @ 其他成员派活；若未通过，请简短指出问题并先询问用户的看法（不要 @ 任何 AI 成员）。`,
+      );
+    } else {
+      lines.push(
+        '以下是群聊中的新消息（请保持群聊回复简短易懂，需要分层时可用 <split/> 拆气泡，发图可用 <send_image path="..." summary="..."/>，补充细节请用 <group_file name="xxx.md" summary="简短概要">...</group_file>）：',
+      );
+    }
+  }
+
+  lines.push(filesIndex);
+  lines.push(`【群聊消息】\n${transcript}`);
+  return lines.join('\n\n');
+}
+
+async function runAgentReply(
+  groupId,
+  memberName,
+  targetMessageIndex,
+  dispatchDepth = 0,
+  reviewContext = null,
+) {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return;
+  const member = group.members.find((m) => m.name === memberName);
+  if (!member) return;
+
+  const startIndex = Math.max(0, member.lastSeenMsgIndex || 0);
+  const relevantMessages = group.messages
+    .slice(startIndex, targetMessageIndex)
+    .filter((m) => m.role === 'user' || (m.role === 'agent' && m.sender !== memberName));
+
+  if (relevantMessages.length === 0) return;
+
+  const agyBin = resolveAgyBinary();
+  const groupFilesDir = getGroupFilesDir(groupId);
+  const effectiveWorkspaceDir =
+    group.workspaceDir && fs.existsSync(group.workspaceDir) ? group.workspaceDir : '';
+  const beforeMtimes = snapshotDirMtimes(groupId);
+  const availableMap = new Map(scanCustomAgents().map((a) => [a.name, a]));
+  const agentDef = availableMap.get(memberName);
+
+  const tryRun = async (useNativeAgentFlag) => {
+    const prompt = buildIncrementalPrompt(
+      group,
+      member,
+      relevantMessages,
+      !useNativeAgentFlag,
+      agentDef,
+      reviewContext,
+    );
+    const args = ['-p', prompt, '--output-format', 'stream-json', '--add-dir', groupFilesDir];
+    if (effectiveWorkspaceDir) {
+      args.push('--add-dir', effectiveWorkspaceDir);
+    }
+    if (useNativeAgentFlag) {
+      args.push('--agent', memberName);
+    }
+    if (member.conversationId) {
+      args.push('--conversation', member.conversationId);
+    }
+    return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
+  };
+
+  let res = await tryRun(!member.fallbackMode);
+
+  if (res.code !== 0 && !member.fallbackMode && !member.conversationId) {
+    const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+    if (
+      combined.includes('agent') ||
+      combined.includes('unknown') ||
+      combined.includes('not found') ||
+      combined.includes('mainagent')
+    ) {
+      member.fallbackMode = true;
+      res = await tryRun(false);
+    }
+  }
+
+  const currentGroup = state.groups.find((g) => g.id === groupId);
+  if (!currentGroup) return;
+  if (!Array.isArray(currentGroup.pendingReviews)) currentGroup.pendingReviews = [];
+  const currentMember = currentGroup.members.find((m) => m.name === memberName);
+  if (!currentMember) return;
+
+  const parsed = parseAgyStreamJsonOutput(res.stdout) || parseAgyJsonOutput(res.stdout);
+  const now = Date.now();
+  let dispatchedTargets = [];
+  let dispatchTargetMsgIndex = 0;
+  let pushedMsgCount = 0;
+  const reviewWakeups = [];
+
+  if (res.code === 0 && parsed && typeof parsed.response === 'string') {
+    if (parsed.conversation_id) {
+      currentMember.conversationId = parsed.conversation_id;
+    }
+    currentMember.seenAnnouncementVersion = Number(currentGroup.announcementVersion) || 0;
+    currentMember.seenAdminStatus = Boolean(currentMember.isAdmin);
+    currentMember.seenAdminPromptVersion = currentMember.isAdmin ? ADMIN_PROMPT_VERSION : 0;
+    currentMember.seenGroupFormatVersion = GROUP_FORMAT_VERSION;
+    currentMember.seenWorkspaceDir = effectiveWorkspaceDir;
+
+    // 1. Sync any files written directly into groupFilesDir by the agent
+    const diskAdded = syncExternalFilesFromDisk(currentGroup, currentMember.name, beforeMtimes);
+
+    // 2. Extract <group_file ...>...</group_file> blocks from the agent's reply
+    const { cleanedText, extractedFiles } = extractGroupFileBlocks(parsed.response);
+    const savedFromBlocks = extractedFiles.map((ef) =>
+      upsertGroupFile(currentGroup, {
+        name: ef.name,
+        buffer: Buffer.from(ef.content, 'utf8'),
+        summary: ef.summary,
+        uploader: currentMember.name,
+      }),
+    );
+
+    const groupDirKey = normalizePathKey(groupFilesDir);
+    const saveImageToGroupFiles = (resolvedPath, customName, summary) => {
+      try {
+        const resolved = path.resolve(resolvedPath);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null;
+        if (
+          !customName &&
+          normalizePathKey(path.dirname(resolved)) === groupDirKey
+        ) {
+          const existing = (currentGroup.files || []).find(
+            (f) => f.path && normalizePathKey(f.path) === normalizePathKey(resolved),
+          );
+          if (existing) {
+            if (summary && summary.trim()) existing.summary = summary.trim();
+            return existing;
+          }
+        }
+        const buf = fs.readFileSync(resolved);
+        return upsertGroupFile(currentGroup, {
+          name: customName || path.basename(resolved),
+          buffer: buf,
+          summary: summary || `${path.basename(resolved)}（图片）`,
+          uploader: currentMember.name,
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    // 3. Parse ordered text/image segments (<send_image>, Markdown local images, <split/>)
+    const rawSegments = parseOrderedReplySegments(
+      cleanedText,
+      groupFilesDir,
+      effectiveWorkspaceDir,
+    );
+    const emittedSourcePaths = new Set();
+    const emittedGroupFileIds = new Set();
+    const finalSegments = [];
+
+    for (const seg of rawSegments) {
+      if (seg.type === 'text') {
+        finalSegments.push(seg);
+      } else if (seg.type === 'image') {
+        const rec = saveImageToGroupFiles(seg.resolvedPath, seg.name, seg.summary);
+        if (rec) {
+          emittedSourcePaths.add(normalizePathKey(seg.resolvedPath));
+          if (rec.path) emittedSourcePaths.add(normalizePathKey(rec.path));
+          emittedGroupFileIds.add(rec.id);
+          finalSegments.push({ type: 'image', file: rec });
+        }
+      }
+    }
+
+    // 4. Auto-capture newly created images from diskAdded, <group_file>, or stream-json tools
+    const extraImageSegments = [];
+    for (const f of [...diskAdded, ...savedFromBlocks]) {
+      if (isImageFile(f.name) && !emittedGroupFileIds.has(f.id)) {
+        emittedGroupFileIds.add(f.id);
+        if (f.path) emittedSourcePaths.add(normalizePathKey(f.path));
+        extraImageSegments.push({ type: 'image', file: f });
+      }
+    }
+    for (const item of parsed.createdPaths || []) {
+      if (!item?.filePath || !isImageFile(item.filePath)) continue;
+      try {
+        const resolved = path.resolve(item.filePath);
+        const key = normalizePathKey(resolved);
+        if (emittedSourcePaths.has(key)) continue;
+        const rec = saveImageToGroupFiles(resolved, '', '');
+        if (rec && !emittedGroupFileIds.has(rec.id)) {
+          emittedSourcePaths.add(key);
+          if (rec.path) emittedSourcePaths.add(normalizePathKey(rec.path));
+          emittedGroupFileIds.add(rec.id);
+          extraImageSegments.push({ type: 'image', file: rec });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const orderedSegments = [...extraImageSegments, ...finalSegments];
+
+    // 5. Collect non-image group file attachments (deduped)
+    const nonImageFilesMap = new Map();
+    for (const f of [...diskAdded, ...savedFromBlocks]) {
+      if (!isImageFile(f.name) && !emittedGroupFileIds.has(f.id)) {
+        nonImageFilesMap.set(f.id, f);
+      }
+    }
+    const attachments = Array.from(nonImageFilesMap.values()).map((f) => ({
+      id: f.id,
+      name: f.name,
+      summary: f.summary,
+      size: f.size,
+      uploader: f.uploader,
+    }));
+
+    if (orderedSegments.length === 0) {
+      orderedSegments.push({
+        type: 'text',
+        text:
+          attachments.length > 0
+            ? `已将详细说明整理到群文件（${attachments.map((a) => a.name).join('、')}）。`
+            : '（无文本回复）',
+      });
+    }
+
+    let lastTextIdx = -1;
+    for (let i = orderedSegments.length - 1; i >= 0; i--) {
+      if (orderedSegments[i].type === 'text') {
+        lastTextIdx = i;
+        break;
+      }
+    }
+    if (attachments.length > 0 && lastTextIdx === -1) {
+      orderedSegments.push({
+        type: 'text',
+        text: `已整理到群文件（${attachments.map((a) => a.name).join('、')}）。`,
+      });
+      lastTextIdx = orderedSegments.length - 1;
+    }
+
+    let lastPushedMsgId = '';
+    for (let idx = 0; idx < orderedSegments.length; idx++) {
+      const seg = orderedSegments[idx];
+      const msgId = `m_${now + idx}_${Math.random().toString(36).slice(2, 8)}`;
+      lastPushedMsgId = msgId;
+      if (seg.type === 'image') {
+        const f = seg.file;
+        currentGroup.messages.push({
+          id: msgId,
+          role: 'agent',
+          sender: currentMember.name,
+          senderIsAdmin: Boolean(currentMember.isAdmin),
+          avatarText: currentMember.avatarText,
+          avatarColor: currentMember.avatarColor,
+          text: '',
+          images: [
+            {
+              id: f.id,
+              name: f.name,
+              summary: f.summary,
+              size: f.size,
+              uploader: f.uploader,
+            },
+          ],
+          attachments: [],
+          timestamp: now + idx,
+          error: false,
+        });
+      } else {
+        currentGroup.messages.push({
+          id: msgId,
+          role: 'agent',
+          sender: currentMember.name,
+          senderIsAdmin: Boolean(currentMember.isAdmin),
+          avatarText: currentMember.avatarText,
+          avatarColor: currentMember.avatarColor,
+          text: seg.text,
+          images: [],
+          attachments: idx === lastTextIdx ? attachments : [],
+          timestamp: now + idx,
+          error: false,
+        });
+      }
+      pushedMsgCount++;
+    }
+
+    const combinedReplyText = orderedSegments
+      .filter((s) => s.type === 'text')
+      .map((s) => s.text)
+      .join('\n');
+
+    // Advance only to targetMessageIndex so concurrent replies from OTHER agents
+    // appended after targetMessageIndex remain visible to this agent on its next turn!
+    currentMember.lastSeenMsgIndex = targetMessageIndex;
+
+    // Group Admin permission: an admin AI can @-mention other members to wake and assign tasks,
+    // establishing an explicit assignment-review relationship.
+    if (currentMember.isAdmin && combinedReplyText) {
+      const others = currentGroup.members.filter((m) => m.name !== currentMember.name);
+      const mentionedOthers = findMentionedMembers(combinedReplyText, others);
+      if (mentionedOthers.length > 0) {
+        if (dispatchDepth < MAX_DISPATCH_DEPTH) {
+          dispatchedTargets = mentionedOthers;
+          dispatchTargetMsgIndex = currentGroup.messages.length;
+          const assigneeNames = mentionedOthers.map((t) => t.name);
+          // Replace any older uncompleted review batch from this same admin covering the same assignees
+          currentGroup.pendingReviews = currentGroup.pendingReviews
+            .map((batch) => {
+              if (batch.adminName !== currentMember.name) return batch;
+              const remaining = (batch.pendingAssignees || []).filter(
+                (n) => !assigneeNames.includes(n),
+              );
+              return { ...batch, pendingAssignees: remaining };
+            })
+            .filter((batch) => (batch.pendingAssignees || []).length > 0);
+
+          currentGroup.pendingReviews.push({
+            id: `rev_${now}_${Math.random().toString(36).slice(2, 7)}`,
+            adminName: currentMember.name,
+            dispatchMsgId: lastPushedMsgId,
+            dispatchMsgIndex: dispatchTargetMsgIndex,
+            allAssignees: [...assigneeNames],
+            pendingAssignees: [...assigneeNames],
+            dispatchDepth: dispatchDepth + 1,
+            createdAt: now,
+          });
+        } else {
+          currentGroup.messages.push({
+            id: `m_${now + pushedMsgCount + 1}_${Math.random().toString(36).slice(2, 8)}`,
+            role: 'system',
+            sender: 'system',
+            text: `已达到管理员连续派发上限（${MAX_DISPATCH_DEPTH} 轮），已暂停自动唤起以避免循环`,
+            timestamp: now + pushedMsgCount + 1,
+          });
+        }
+      }
+    }
+  } else {
+    const errMsg =
+      (parsed && (parsed.error || parsed.message)) ||
+      res.stderr.trim() ||
+      res.stdout.trim() ||
+      `agy 进程退出，错误码 ${res.code}`;
+    currentGroup.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: currentMember.name,
+      senderIsAdmin: Boolean(currentMember.isAdmin),
+      avatarText: currentMember.avatarText,
+      avatarColor: currentMember.avatarColor,
+      text: `[调用失败] ${errMsg}`,
+      timestamp: now,
+      error: true,
+    });
+    pushedMsgCount = 1;
+  }
+
+  // Check if this member's reply fulfills an active assignment-review relationship.
+  // ONLY when such a relationship exists does the assigning admin get woken up to review!
+  const remainingBatches = [];
+  for (const batch of currentGroup.pendingReviews) {
+    const batchMinIndex = Number(batch.dispatchMsgIndex) || 0;
+    if (
+      !Array.isArray(batch.pendingAssignees) ||
+      !batch.pendingAssignees.includes(currentMember.name) ||
+      targetMessageIndex < batchMinIndex
+    ) {
+      remainingBatches.push(batch);
+      continue;
+    }
+    const nextPending = batch.pendingAssignees.filter((n) => n !== currentMember.name);
+    if (nextPending.length > 0) {
+      remainingBatches.push({ ...batch, pendingAssignees: nextPending });
+    } else {
+      // All assignees for this admin's dispatch batch have replied -> consume batch & wake admin
+      const adminMember = currentGroup.members.find(
+        (m) => m.name === batch.adminName && m.isAdmin && m.name !== currentMember.name,
+      );
+      if (adminMember) {
+        reviewWakeups.push({
+          adminName: adminMember.name,
+          assignees: Array.isArray(batch.allAssignees) ? batch.allAssignees : [currentMember.name],
+          targetMsgIndex: currentGroup.messages.length,
+          dispatchDepth: Number(batch.dispatchDepth) || dispatchDepth,
+        });
+      }
+    }
+  }
+  currentGroup.pendingReviews = remainingBatches;
+
+  currentGroup.updatedAt = now;
+  if (state.activeChatType !== 'group' || state.activeGroupId !== currentGroup.id) {
+    currentGroup.unreadCount = (currentGroup.unreadCount || 0) + Math.max(1, pushedMsgCount);
+  }
+  saveState();
+
+  // Enqueue dispatched targets & admin review wakeups BEFORE this task exits
+  // so pendingByGroup never drops to 0 prematurely!
+  const pSet = getPendingSet(currentGroup.id);
+  for (const target of dispatchedTargets) {
+    pSet.add(target.name);
+    enqueueForAgent(currentGroup.id, target.name, () =>
+      runAgentReply(currentGroup.id, target.name, dispatchTargetMsgIndex, dispatchDepth + 1, null),
+    );
+  }
+  for (const rw of reviewWakeups) {
+    pSet.add(rw.adminName);
+    enqueueForAgent(currentGroup.id, rw.adminName, () =>
+      runAgentReply(currentGroup.id, rw.adminName, rw.targetMsgIndex, rw.dispatchDepth, {
+        assignees: rw.assignees,
+      }),
+    );
+  }
+}
+
+function findMentionedMembers(text, members) {
+  const mentioned = [];
+  for (const m of members) {
+    const escaped = m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`@${escaped}(?=$|[\\s,，。.:：!！?？;；、)）\\]*\`"'”’])`, 'i');
+    if (regex.test(text)) {
+      mentioned.push(m);
+    }
+  }
+  return mentioned;
+}
+
+const DM_CREATE_TOOLS = new Set([
+  'write_file',
+  'write_to_file',
+  'create_file',
+  'save_file',
+  'generate_image',
+  'notebook_edit',
+]);
+
+const DM_EDIT_TOOLS = new Set([
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
+const FILE_PATH_PARAM_KEYS = new Set([
+  'path',
+  'targetfile',
+  'filepath',
+  'absolutepath',
+  'file_path',
+  'output_path',
+  'destination',
+  'image_path',
+]);
+
+function extractPathFromToolParams(params) {
+  if (!params || typeof params !== 'object') return null;
+  for (const [k, v] of Object.entries(params)) {
+    if (typeof v === 'string' && v.trim() && FILE_PATH_PARAM_KEYS.has(k.toLowerCase())) {
+      return v.trim();
+    }
+  }
+  return null;
+}
+
+function parseAgyStreamJsonOutput(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) return null;
+
+  let conversationId = null;
+  let responseText = null;
+  let deltaText = '';
+  let errorMsg = null;
+  let status = null;
+  const createdPaths = [];
+  const editedPaths = [];
+  let sawNdjson = false;
+
+  const lines = trimmed.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (obj.event) {
+      sawNdjson = true;
+    }
+    if (obj.conversation_id) {
+      conversationId = obj.conversation_id;
+    }
+    if (obj.event === 'step_update' && obj.step_update) {
+      const su = obj.step_update;
+      if (su.conversation_id) conversationId = su.conversation_id;
+      if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+        deltaText += su.text_delta;
+      }
+      if (su.step_type === 'tool' && su.state === 'DONE') {
+        const toolName = String(su.tool_name || su.tool_info?.name || '').toLowerCase();
+        const filePath = extractPathFromToolParams(su.tool_info?.parameters);
+        if (filePath) {
+          if (DM_CREATE_TOOLS.has(toolName)) {
+            createdPaths.push({ filePath, toolName });
+          } else if (DM_EDIT_TOOLS.has(toolName)) {
+            editedPaths.push({ filePath, toolName });
+          }
+        }
+      }
+    } else if (obj.event === 'result' && obj.result) {
+      const r = obj.result;
+      if (r.conversation_id) conversationId = r.conversation_id;
+      if (typeof r.response === 'string') responseText = r.response;
+      if (r.status) status = r.status;
+      if (r.error || r.message) errorMsg = r.error || r.message;
+    } else if (typeof obj.response === 'string' && !sawNdjson) {
+      responseText = obj.response;
+      if (obj.error || obj.message) errorMsg = obj.error || obj.message;
+    }
+  }
+
+  if (responseText === null && deltaText) {
+    responseText = deltaText;
+  }
+
+  return {
+    conversation_id: conversationId,
+    response: responseText,
+    status,
+    error: errorMsg,
+    createdPaths,
+    editedPaths,
+  };
+}
+
+function extractFileLinksFromResponse(responseText) {
+  const paths = [];
+  if (!responseText) return paths;
+  const regex = /file:\/\/\/([^\s)\]"'<>]+)/gi;
+  let m;
+  while ((m = regex.exec(responseText)) !== null) {
+    let raw = m[1];
+    try {
+      raw = decodeURIComponent(raw);
+    } catch {
+      // keep raw
+    }
+    raw = raw.replace(/#L\d+(?:-L?\d+)?$/i, '');
+    if (/^[A-Za-z]:\//.test(raw)) {
+      paths.push(raw.replace(/\//g, path.sep));
+    } else if (process.platform !== 'win32') {
+      paths.push('/' + raw);
+    }
+  }
+  return paths;
+}
+
+function snapshotGenericDirMtimes(dirPath) {
+  const map = new Map();
+  if (!dirPath || !fs.existsSync(dirPath)) return map;
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      const stat = fs.statSync(fullPath);
+      map.set(fullPath, stat.mtimeMs);
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+function normalizePathKey(p) {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function upsertDmSessionFile(session, { filePath, uploader, toolName = 'write_file' }) {
+  if (!filePath) return null;
+  let resolved;
+  try {
+    resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) return null;
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) return null;
+
+    const name = path.basename(resolved);
+    let summary = '';
+    if (isTextFile(name)) {
+      try {
+        const raw = fs.readFileSync(resolved, 'utf8');
+        const { meta, body } = parseFrontmatter(raw);
+        summary =
+          (meta.summary || meta.description || '').trim() || extractAutoSummary(name, body);
+      } catch {
+        summary = '文本文件';
+      }
+    } else {
+      summary = extractAutoSummary(name, '');
+    }
+
+    const now = Date.now();
+    const key = normalizePathKey(resolved);
+    if (!Array.isArray(session.files)) session.files = [];
+    const existing = session.files.find((f) => f.path && normalizePathKey(f.path) === key);
+    if (existing) {
+      existing.name = name;
+      existing.path = resolved;
+      existing.summary = summary;
+      existing.uploader = uploader;
+      existing.size = stat.size;
+      existing.updatedAt = now;
+      existing.uploadedAt = now;
+      existing.toolName = toolName;
+      return existing;
+    }
+
+    const record = {
+      id: `df_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      path: resolved,
+      summary,
+      uploader,
+      size: stat.size,
+      createdAt: now,
+      updatedAt: now,
+      uploadedAt: now,
+      toolName,
+    };
+    session.files.unshift(record);
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function buildDmPrompt(dm, session, userText, includeFallbackSystemPrompt, agentDef) {
+  // Standalone DM & all subsequent turns: NEVER inject any group chat rules!
+  if (session.conversationId) {
+    const currentWs = (session.workspaceDir || '').trim();
+    const seenWs = (session.seenWorkspaceDir || '').trim();
+    if (currentWs !== seenWs) {
+      const wsNotice = currentWs
+        ? `【当前会话工作区已变更为：${currentWs}】`
+        : `【当前会话工作区已恢复默认：${process.cwd()}】`;
+      return `${wsNotice}\n\n${userText}`;
+    }
+    return userText;
+  }
+
+  const lines = [];
+  if (includeFallbackSystemPrompt && agentDef?.body) {
+    lines.push(`以下是你的角色设定，请严格遵守：\n${agentDef.body}\n---`);
+  }
+
+  if (session.mode === 'from_group') {
+    const srcName = session.sourceGroupName || '群聊';
+    if (session.seededAnnouncement && session.seededAnnouncement.trim()) {
+      lines.push(
+        `【群公告 / 项目级 AGENTS.md（来自群聊「${srcName}」）】\n${session.seededAnnouncement.trim()}\n---`,
+      );
+    }
+    if (session.seededGroupTranscript && session.seededGroupTranscript.trim()) {
+      lines.push(
+        `【群聊历史聊天记录（来自群聊「${srcName}」，供本次私聊参考）】\n${session.seededGroupTranscript.trim()}\n---`,
+      );
+    }
+    if (session.seededGroupFilesNote && session.seededGroupFilesNote.trim()) {
+      lines.push(`${session.seededGroupFilesNote.trim()}\n---`);
+    }
+    lines.push(
+      `现在用户从群聊「${srcName}」进入与你的一对一私聊，以下是用户发送的消息：\n\n${userText}`,
+    );
+    return lines.join('\n\n');
+  }
+
+  // Standalone DM: completely clean, no group rules, no group context
+  if (lines.length === 0) {
+    return userText;
+  }
+  lines.push(userText);
+  return lines.join('\n\n');
+}
+
+async function runDmReply(dmId, sessionId, userText) {
+  const dm = (state.dms || []).find((d) => d.id === dmId);
+  if (!dm) return;
+  const session = (dm.sessions || []).find((s) => s.id === sessionId);
+  if (!session) return;
+
+  const agyBin = resolveAgyBinary();
+  const sessionFilesDir = getDmSessionFilesDir(dmId, sessionId);
+  const effectiveWorkspaceDir =
+    session.workspaceDir && fs.existsSync(session.workspaceDir) ? session.workspaceDir : '';
+  const beforeMtimes = snapshotGenericDirMtimes(sessionFilesDir);
+  const turnStartMs = Date.now();
+  const availableMap = new Map(scanCustomAgents().map((a) => [a.name, a]));
+  const agentDef = availableMap.get(dm.agentName);
+
+  const extraDirs = [sessionFilesDir];
+  if (effectiveWorkspaceDir) {
+    extraDirs.push(effectiveWorkspaceDir);
+  }
+  if (session.mode === 'from_group' && session.sourceGroupId) {
+    const groupDir = getGroupFilesDir(session.sourceGroupId);
+    if (fs.existsSync(groupDir)) {
+      extraDirs.push(groupDir);
+    }
+  }
+
+  const tryRun = async (useNativeAgentFlag) => {
+    const prompt = buildDmPrompt(dm, session, userText, !useNativeAgentFlag, agentDef);
+    const args = ['-p', prompt, '--output-format', 'stream-json'];
+    for (const d of extraDirs) {
+      args.push('--add-dir', d);
+    }
+    if (useNativeAgentFlag) {
+      args.push('--agent', dm.agentName);
+    }
+    if (session.conversationId) {
+      args.push('--conversation', session.conversationId);
+    }
+    return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
+  };
+
+  let res = await tryRun(!session.fallbackMode);
+
+  if (res.code !== 0 && !session.fallbackMode && !session.conversationId) {
+    const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+    if (
+      combined.includes('agent') ||
+      combined.includes('unknown') ||
+      combined.includes('not found') ||
+      combined.includes('mainagent')
+    ) {
+      session.fallbackMode = true;
+      res = await tryRun(false);
+    }
+  }
+
+  const currentDm = (state.dms || []).find((d) => d.id === dmId);
+  if (!currentDm) return;
+  const currentSession = (currentDm.sessions || []).find((s) => s.id === sessionId);
+  if (!currentSession) return;
+
+  const parsed = parseAgyStreamJsonOutput(res.stdout);
+  const now = Date.now();
+
+  if (res.code === 0 && parsed && typeof parsed.response === 'string') {
+    if (parsed.conversation_id) {
+      currentSession.conversationId = parsed.conversation_id;
+    }
+    currentSession.seenWorkspaceDir = effectiveWorkspaceDir;
+
+    const turnCreatedFiles = [];
+    const seenKeys = new Set();
+    const recordTurnFile = (fp, toolName) => {
+      const rec = upsertDmSessionFile(currentSession, {
+        filePath: fp,
+        uploader: currentDm.agentName,
+        toolName,
+      });
+      if (rec) {
+        const key = normalizePathKey(rec.path);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          turnCreatedFiles.push(rec);
+        }
+      }
+    };
+
+    // 1. Files explicitly created via file-writing tools in stream-json events
+    for (const item of parsed.createdPaths || []) {
+      recordTurnFile(item.filePath, item.toolName);
+    }
+
+    // 2. Refresh metadata if agent edited a file already tracked in this session
+    const existingKeys = new Set(
+      (currentSession.files || []).filter((f) => f.path).map((f) => normalizePathKey(f.path)),
+    );
+    for (const item of parsed.editedPaths || []) {
+      try {
+        const key = normalizePathKey(item.filePath);
+        if (existingKeys.has(key)) {
+          recordTurnFile(item.filePath, item.toolName);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 3. Any files newly created inside sessionFilesDir (e.g. via run_command)
+    const afterMtimes = snapshotGenericDirMtimes(sessionFilesDir);
+    for (const [fp, mtime] of afterMtimes.entries()) {
+      const prev = beforeMtimes.get(fp);
+      if (prev === undefined || prev !== mtime) {
+        recordTurnFile(fp, 'disk');
+      }
+    }
+
+    // 4. Any local file:/// links mentioned in response created during this turn
+    for (const fp of extractFileLinksFromResponse(parsed.response)) {
+      try {
+        const resolved = path.resolve(fp);
+        if (fs.existsSync(resolved)) {
+          const st = fs.statSync(resolved);
+          if (st.isFile() && st.mtimeMs >= turnStartMs - 2000) {
+            recordTurnFile(resolved, 'link');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const rawSegments = parseOrderedReplySegments(
+      parsed.response,
+      sessionFilesDir,
+      effectiveWorkspaceDir,
+    );
+    const dmOrderedSegments = [];
+    const emittedDmImageKeys = new Set();
+
+    for (const seg of rawSegments) {
+      if (seg.type === 'text') {
+        dmOrderedSegments.push(seg);
+      } else if (seg.type === 'image') {
+        const rec = upsertDmSessionFile(currentSession, {
+          filePath: seg.resolvedPath,
+          uploader: currentDm.agentName,
+          toolName: 'send_image',
+        });
+        if (rec) {
+          if (seg.summary) rec.summary = seg.summary;
+          emittedDmImageKeys.add(normalizePathKey(rec.path));
+          dmOrderedSegments.push({ type: 'image', file: rec });
+        }
+      }
+    }
+
+    const extraDmImages = [];
+    const nonImageAttachments = [];
+    for (const f of turnCreatedFiles) {
+      if (isImageFile(f.name)) {
+        const k = normalizePathKey(f.path);
+        if (!emittedDmImageKeys.has(k)) {
+          emittedDmImageKeys.add(k);
+          extraDmImages.push({ type: 'image', file: f });
+        }
+      } else {
+        nonImageAttachments.push({
+          id: f.id,
+          name: f.name,
+          summary: f.summary,
+          size: f.size,
+          uploader: f.uploader,
+        });
+      }
+    }
+
+    const finalDmSegments = [...extraDmImages, ...dmOrderedSegments];
+    if (finalDmSegments.length === 0) {
+      finalDmSegments.push({
+        type: 'text',
+        text: parsed.response.trim() || '（无文本回复）',
+      });
+    }
+    let lastDmTextIdx = -1;
+    for (let i = finalDmSegments.length - 1; i >= 0; i--) {
+      if (finalDmSegments[i].type === 'text') {
+        lastDmTextIdx = i;
+        break;
+      }
+    }
+    if (nonImageAttachments.length > 0 && lastDmTextIdx === -1) {
+      finalDmSegments.push({
+        type: 'text',
+        text: `已创建文件（${nonImageAttachments.map((a) => a.name).join('、')}）。`,
+      });
+      lastDmTextIdx = finalDmSegments.length - 1;
+    }
+
+    for (let idx = 0; idx < finalDmSegments.length; idx++) {
+      const seg = finalDmSegments[idx];
+      if (seg.type === 'image') {
+        const f = seg.file;
+        currentSession.messages.push({
+          id: `m_${now + idx}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'agent',
+          sender: currentDm.agentName,
+          avatarText: currentDm.avatarText,
+          avatarColor: currentDm.avatarColor,
+          text: '',
+          images: [
+            {
+              id: f.id,
+              name: f.name,
+              summary: f.summary,
+              size: f.size,
+              uploader: f.uploader,
+            },
+          ],
+          attachments: [],
+          timestamp: now + idx,
+          error: false,
+        });
+      } else {
+        currentSession.messages.push({
+          id: `m_${now + idx}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'agent',
+          sender: currentDm.agentName,
+          avatarText: currentDm.avatarText,
+          avatarColor: currentDm.avatarColor,
+          text: seg.text,
+          images: [],
+          attachments: idx === lastDmTextIdx ? nonImageAttachments : [],
+          timestamp: now + idx,
+          error: false,
+        });
+      }
+    }
+  } else {
+    const errMsg =
+      (parsed && parsed.error) ||
+      res.stderr.trim() ||
+      res.stdout.trim() ||
+      `agy 进程退出，错误码 ${res.code}`;
+    currentSession.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: currentDm.agentName,
+      avatarText: currentDm.avatarText,
+      avatarColor: currentDm.avatarColor,
+      text: `[调用失败] ${errMsg}`,
+      timestamp: now,
+      error: true,
+    });
+  }
+
+  currentSession.updatedAt = now;
+  currentDm.updatedAt = now;
+  if (state.activeChatType !== 'dm' || state.activeDmId !== currentDm.id) {
+    currentDm.unreadCount = (currentDm.unreadCount || 0) + 1;
+  }
+  saveState();
+}
+
+function readFileForPreview(record) {
+  if (!record || !record.path || !fs.existsSync(record.path)) {
+    throw new Error('文件不存在或已被删除。');
+  }
+
+  const ext = path.extname(record.name).toLowerCase();
+  const stat = fs.statSync(record.path);
+  const result = {
+    id: record.id,
+    name: record.name,
+    summary: record.summary,
+    uploader: record.uploader,
+    size: stat.size,
+    path: record.path,
+    uploadedAt: record.uploadedAt || record.updatedAt || record.createdAt,
+    kind: 'binary',
+    text: null,
+    imageDataUrl: null,
+  };
+
+  if (IMAGE_MIME_BY_EXT[ext]) {
+    const buf = fs.readFileSync(record.path);
+    if (buf.length <= MAX_UPLOAD_BYTES) {
+      result.kind = 'image';
+      result.imageDataUrl = `data:${IMAGE_MIME_BY_EXT[ext]};base64,${buf.toString('base64')}`;
+    }
+  } else if (isTextFile(record.name)) {
+    result.kind = 'text';
+    const raw = fs.readFileSync(record.path, 'utf8');
+    result.text =
+      raw.length > 200000 ? raw.slice(0, 200000) + '\n\n...(内容过长，已截断预览)' : raw;
+  }
+  return result;
+}
+
+function summarizeGroup(g) {
+  const lastMsg = g.messages[g.messages.length - 1];
+  let preview = '';
+  if (lastMsg) {
+    const hasImages = Array.isArray(lastMsg.images) && lastMsg.images.length > 0;
+    if (lastMsg.role === 'system') {
+      preview = lastMsg.text;
+    } else if (lastMsg.role === 'user') {
+      const body =
+        hasImages && !lastMsg.text
+          ? '[图片]'
+          : Array.isArray(lastMsg.attachments) && lastMsg.attachments.length > 0 && !lastMsg.text
+            ? `[文件] ${lastMsg.attachments[0].name}`
+            : lastMsg.text;
+      preview = `我: ${body}`;
+    } else {
+      const body = hasImages && !lastMsg.text ? '[图片]' : lastMsg.text;
+      preview = `${lastMsg.sender}: ${body}`;
+    }
+  }
+  const pending = Array.from(getPendingSet(g.id));
+  return {
+    type: 'group',
+    id: g.id,
+    name: g.name,
+    memberCount: g.members.length,
+    updatedAt: g.updatedAt || g.createdAt,
+    unreadCount: g.unreadCount || 0,
+    lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
+    pendingAgents: pending,
+    avatars: [
+      { avatarText: '我', avatarColor: '#07c160' },
+      ...g.members.slice(0, 8).map((m) => ({
+        avatarText: m.avatarText,
+        avatarColor: m.avatarColor,
+      })),
+    ],
+  };
+}
+
+function summarizeDm(d) {
+  const activeSession = getDmSession(d);
+  // Pick the most recent message across active session (or latest session)
+  const sortedSessions = [...(d.sessions || [])].sort(
+    (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+  );
+  const latestSession = sortedSessions[0] || activeSession;
+  const lastMsg = latestSession?.messages?.[latestSession.messages.length - 1];
+  let preview = '';
+  if (lastMsg) {
+    const hasImages = Array.isArray(lastMsg.images) && lastMsg.images.length > 0;
+    if (lastMsg.role === 'system') {
+      preview = lastMsg.text;
+    } else if (lastMsg.role === 'user') {
+      preview = `我: ${lastMsg.text}`;
+    } else {
+      preview = hasImages && !lastMsg.text ? '[图片]' : lastMsg.text;
+    }
+  }
+  return {
+    type: 'dm',
+    id: d.id,
+    agentName: d.agentName,
+    name: d.agentName,
+    avatarText: d.avatarText,
+    avatarColor: d.avatarColor,
+    updatedAt: d.updatedAt || d.createdAt,
+    unreadCount: d.unreadCount || 0,
+    lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
+    isPending: isDmPending(d.id),
+    sessionCount: (d.sessions || []).length,
+  };
+}
+
+function getPublicState() {
+  if (!Array.isArray(state.dms)) state.dms = [];
+  const activeGroup = getGroup();
+  const activeDmObj = state.activeChatType === 'dm' ? getDm() : null;
+  if (state.activeChatType === 'dm' && !activeDmObj) {
+    state.activeChatType = 'group';
+  }
+  const activeChatType = state.activeChatType === 'dm' && activeDmObj ? 'dm' : 'group';
+
+  const scannedAgents = scanCustomAgents();
+  const scannedMap = new Map(scannedAgents.map((a) => [a.name, a]));
+  const availableAgents = scannedAgents.map((a) => ({
+    name: a.name,
+    description: a.description,
+    avatarText: a.avatarText,
+    avatarColor: a.avatarColor,
+    source: a.source,
+    filePath: a.filePath || '',
+    inGroup: activeGroup.members.some((m) => m.name === a.name),
+    isFriend: state.dms.some((d) => d.agentName === a.name),
+  }));
+
+  const sortedGroups = [...state.groups]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .map(summarizeGroup);
+
+  const sortedDms = [...state.dms]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .map(summarizeDm);
+
+  const chatList = [...sortedGroups, ...sortedDms].sort(
+    (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+  );
+
+  // Filter out files deleted externally from disk
+  const validFiles = (activeGroup.files || []).filter((f) => f.path && fs.existsSync(f.path));
+
+  let activeDmPublic = null;
+  if (activeDmObj) {
+    const activeSession = getDmSession(activeDmObj);
+    const validSessionFiles = (activeSession.files || []).filter(
+      (f) => f.path && fs.existsSync(f.path),
+    );
+    const sortedSessions = [...(activeDmObj.sessions || [])]
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((s) => ({
+        id: s.id,
+        title: s.title || '新对话',
+        mode: s.mode || 'standalone',
+        workspaceDir: s.workspaceDir || '',
+        sourceGroupName: s.sourceGroupName || '',
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        messageCount: (s.messages || []).filter((m) => m.role !== 'system').length,
+        fileCount: (s.files || []).filter((f) => f.path && fs.existsSync(f.path)).length,
+        isPending: isDmSessionPending(activeDmObj.id, s.id),
+      }));
+
+    activeDmPublic = {
+      id: activeDmObj.id,
+      agentName: activeDmObj.agentName,
+      description: activeDmObj.description || '',
+      avatarText: activeDmObj.avatarText,
+      avatarColor: activeDmObj.avatarColor,
+      source: activeDmObj.source || 'global',
+      filePath: scannedMap.get(activeDmObj.agentName)?.filePath || '',
+      activeSessionId: activeSession.id,
+      sessions: sortedSessions,
+      activeSession: {
+        id: activeSession.id,
+        title: activeSession.title || '新对话',
+        mode: activeSession.mode || 'standalone',
+        workspaceDir: activeSession.workspaceDir || '',
+        sourceGroupId: activeSession.sourceGroupId || null,
+        sourceGroupName: activeSession.sourceGroupName || '',
+        hasSeededAnnouncement: Boolean(
+          activeSession.seededAnnouncement && activeSession.seededAnnouncement.trim(),
+        ),
+        hasSeededHistory: Boolean(
+          activeSession.seededGroupTranscript && activeSession.seededGroupTranscript.trim(),
+        ),
+        messages: (activeSession.messages || []).slice(-200),
+        files: validSessionFiles.map((f) => ({
+          id: f.id,
+          name: f.name,
+          path: f.path,
+          summary: f.summary,
+          uploader: f.uploader,
+          size: f.size,
+          createdAt: f.createdAt,
+          updatedAt: f.updatedAt || f.uploadedAt || f.createdAt,
+        })),
+        isPending: isDmSessionPending(activeDmObj.id, activeSession.id),
+      },
+    };
+  }
+
+  return {
+    activeChatType,
+    activeChatId: activeChatType === 'dm' ? activeDmObj.id : activeGroup.id,
+    activeGroupId: activeGroup.id,
+    activeDmId: activeDmObj ? activeDmObj.id : state.activeDmId || null,
+    chatList,
+    groups: sortedGroups,
+    activeGroup: {
+      id: activeGroup.id,
+      name: activeGroup.name,
+      workspaceDir: activeGroup.workspaceDir || '',
+      announcement: activeGroup.announcement || '',
+      members: activeGroup.members.map((m) => ({
+        name: m.name,
+        description: m.description,
+        avatarText: m.avatarText,
+        avatarColor: m.avatarColor,
+        source: m.source,
+        filePath: scannedMap.get(m.name)?.filePath || '',
+        isAdmin: Boolean(m.isAdmin),
+      })),
+      messages: activeGroup.messages.slice(-200),
+      files: validFiles.map((f) => ({
+        id: f.id,
+        name: f.name,
+        path: f.path,
+        summary: f.summary,
+        uploader: f.uploader,
+        size: f.size,
+        uploadedAt: f.uploadedAt,
+      })),
+      pendingAgents: Array.from(getPendingSet(activeGroup.id)),
+    },
+    activeDm: activeDmPublic,
+    hasAnyPending: hasAnyPending(),
+    availableAgents,
+    agentsDir: path.join(os.homedir(), '.gemini', 'config', 'agents'),
+    defaultWorkspaceDir: process.cwd(),
+  };
+}
+
+function readAppHtml() {
+  const htmlPath = process.env.GROUP_CHAT_APP_HTML || path.join(__dirname, 'ui', 'dist', 'app.html');
+  return fs.readFileSync(htmlPath, 'utf8');
+}
+
+const server = new Server(
+  {
+    name: 'agent-group-chat',
+    version: '0.4.0',
+  },
+  {
+    capabilities: {
+      tools: {},
+      resources: {},
+    },
+  },
+);
+
+server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+  resources: [
+    {
+      uri: APP_URI,
+      name: 'Agent Group Chat UI',
+      description: 'WeChat-style multi-group chat interface with shared group files for custom agents.',
+      mimeType: APP_MIME,
+      _meta: {
+        ui: {
+          prefersBorder: false,
+        },
+      },
+    },
+  ],
+}));
+
+server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+  if (request.params.uri !== APP_URI) {
+    throw new Error(`Unknown resource: ${request.params.uri}`);
+  }
+  return {
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME,
+        text: readAppHtml(),
+        _meta: {
+          ui: {
+            prefersBorder: false,
+          },
+        },
+      },
+    ],
+  };
+});
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [
+    {
+      name: 'open_group_chat',
+      title: 'Agent Group Chat',
+      description: 'Open the WeChat-style group chat panel for inviting and chatting with custom agents.',
+      inputSchema: { type: 'object', properties: {} },
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'global', title: 'Agent Group' },
+            { type: 'aux_pane', title: 'Agent Group' },
+          ],
+        },
+      },
+    },
+    {
+      name: 'gc_get_state',
+      title: 'Get group chat state',
+      description: 'Internal app tool to fetch all groups, active group messages, group files, pending replies, and available custom agents.',
+      inputSchema: { type: 'object', properties: {} },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_create_group',
+      title: 'Create group chat',
+      description: 'Internal app tool to create a new group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          workspaceDir: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_select_group',
+      title: 'Select active group chat',
+      description: 'Internal app tool to switch the active group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: { groupId: { type: 'string' } },
+        required: ['groupId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_delete_group',
+      title: 'Delete group chat',
+      description: 'Internal app tool to delete a group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: { groupId: { type: 'string' } },
+        required: ['groupId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_invite_agent',
+      title: 'Invite custom agent into group',
+      description: 'Internal app tool to invite a custom agent into the active group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentName: { type: 'string' },
+          groupId: { type: 'string' },
+        },
+        required: ['agentName'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_remove_agent',
+      title: 'Remove custom agent from group',
+      description: 'Internal app tool to remove an agent from the active group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentName: { type: 'string' },
+          groupId: { type: 'string' },
+        },
+        required: ['agentName'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_send_message',
+      title: 'Send message to group chat',
+      description: 'Internal app tool to post a user message and trigger replies from group agents.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string' },
+          groupId: { type: 'string' },
+        },
+        required: ['text'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_upload_file',
+      title: 'Upload file to group files',
+      description: 'Internal app tool for the user to upload a file with an optional brief summary into the active group.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          fileName: { type: 'string' },
+          summary: { type: 'string' },
+          contentBase64: { type: 'string' },
+        },
+        required: ['fileName', 'contentBase64'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_read_file',
+      title: 'Read a group file for preview',
+      description: 'Internal app tool to read a group file content for preview in the UI.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          fileId: { type: 'string' },
+        },
+        required: ['fileId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_delete_file',
+      title: 'Delete a group file',
+      description: 'Internal app tool to delete a file from the active group.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          fileId: { type: 'string' },
+        },
+        required: ['fileId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_update_announcement',
+      title: 'Update group announcement (project-level AGENTS.md)',
+      description: 'Internal app tool to update the group announcement loaded by all group agents like project-level AGENTS.md.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          announcement: { type: 'string' },
+        },
+        required: ['announcement'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_set_member_admin',
+      title: 'Set or unset group admin permission for an AI member',
+      description: 'Internal app tool to grant or revoke group admin permission (allowing an AI to @-mention and wake other AI members).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          agentName: { type: 'string' },
+          isAdmin: { type: 'boolean' },
+        },
+        required: ['agentName', 'isAdmin'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_add_friend',
+      title: 'Add custom agent as a direct-message friend',
+      description: 'Internal app tool to add a custom agent as a standalone friend for direct private chat without group chat rules.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentName: { type: 'string' },
+        },
+        required: ['agentName'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_open_dm_from_group',
+      title: 'Open direct message with an agent from a group chat',
+      description: 'Internal app tool to open a private chat with a group member, injecting group chat history and group announcement without group chat rules.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          agentName: { type: 'string' },
+        },
+        required: ['groupId', 'agentName'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_select_dm',
+      title: 'Select active direct-message chat',
+      description: 'Internal app tool to switch to a direct-message friend chat.',
+      inputSchema: {
+        type: 'object',
+        properties: { dmId: { type: 'string' } },
+        required: ['dmId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_delete_dm',
+      title: 'Delete a direct-message friend chat',
+      description: 'Internal app tool to remove a friend direct-message entry and its sessions.',
+      inputSchema: {
+        type: 'object',
+        properties: { dmId: { type: 'string' } },
+        required: ['dmId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_create_session',
+      title: 'Create a new standalone session in a direct-message chat',
+      description: 'Internal app tool to create and select a fresh session inside a direct-message chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          title: { type: 'string' },
+        },
+        required: ['dmId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_select_session',
+      title: 'Select a session in a direct-message chat',
+      description: 'Internal app tool to switch the active session within a direct-message chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+        },
+        required: ['dmId', 'sessionId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_delete_session',
+      title: 'Delete a session in a direct-message chat',
+      description: 'Internal app tool to delete a session within a direct-message chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+        },
+        required: ['dmId', 'sessionId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_send_message',
+      title: 'Send message in a direct-message session',
+      description: 'Internal app tool to send a user message in a direct-message session and trigger the agent reply.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['dmId', 'text'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_read_file',
+      title: 'Read a file created by agent in a DM session',
+      description: 'Internal app tool to preview a file created by the agent in a direct-message session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          fileId: { type: 'string' },
+        },
+        required: ['dmId', 'fileId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_update_workspace',
+      title: 'Update workspace directory for a group chat or DM session',
+      description: 'Internal app tool to set or clear the local workspace directory for a group chat or direct-message session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          workspaceDir: { type: 'string' },
+        },
+        required: ['scope'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_pick_folder',
+      title: 'Open OS folder picker dialog',
+      description: 'Internal app tool to let the user pick a local folder via the native OS folder dialog.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          initialDir: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_reveal_file',
+      title: 'Reveal a group or session file in File Explorer',
+      description: 'Internal app tool to open Windows File Explorer (or OS file manager) showing a file or the group files folder.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          fileId: { type: 'string' },
+          openFolderOnly: { type: 'boolean' },
+        },
+        required: ['scope'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_open_agent_file',
+      title: 'Open a custom agent markdown configuration file',
+      description: 'Internal app tool to open a custom agent .md file in the local editor.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentName: { type: 'string' },
+        },
+        required: ['agentName'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_update_file_summary',
+      title: 'Update file summary for a group or DM session file',
+      description: 'Internal app tool to edit the summary text of a group file or DM session file.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          fileId: { type: 'string' },
+          summary: { type: 'string' },
+        },
+        required: ['scope', 'fileId', 'summary'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+  ],
+}));
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  const { name, arguments: args = {} } = request.params;
+
+  if (name === 'open_group_chat') {
+    const publicState = getPublicState();
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Agent Group Chat opened (${publicState.groups.length} groups, ${publicState.availableAgents.length} custom agents available).`,
+        },
+      ],
+      structuredContent: publicState,
+    };
+  }
+
+  if (name === 'gc_get_state') {
+    return {
+      content: [{ type: 'text', text: 'OK' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_create_group') {
+    const rawName = String(args.name || '').trim();
+    const workspaceDir = validateWorkspaceDir(args.workspaceDir || '');
+    const defaultName = `群聊 ${state.groups.length + 1}`;
+    const group = makeNewGroup(rawName || defaultName, workspaceDir);
+    state.groups.unshift(group);
+    state.activeChatType = 'group';
+    state.activeGroupId = group.id;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Created group ${group.name}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_select_group') {
+    const groupId = String(args.groupId || '').trim();
+    const found = state.groups.find((g) => g.id === groupId);
+    if (found) {
+      state.activeChatType = 'group';
+      state.activeGroupId = found.id;
+      found.unreadCount = 0;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'OK' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_delete_group') {
+    const groupId = String(args.groupId || '').trim();
+    state.groups = state.groups.filter((g) => g.id !== groupId);
+    pendingByGroup.delete(groupId);
+    try {
+      fs.rmSync(getGroupFilesDir(groupId), { recursive: true, force: true });
+      fs.rmSync(getGroupAnnouncementDir(groupId), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    if (state.groups.length === 0) {
+      const fresh = makeNewGroup('Agent 群聊');
+      state.groups.push(fresh);
+      state.activeGroupId = fresh.id;
+    } else if (state.activeGroupId === groupId) {
+      const sorted = [...state.groups].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      state.activeGroupId = sorted[0].id;
+    }
+    saveState();
+    return {
+      content: [{ type: 'text', text: 'Deleted group' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_invite_agent') {
+    const group = getGroup(args.groupId);
+    const agentName = String(args.agentName || '').trim();
+    const available = scanCustomAgents();
+    const found = available.find((a) => a.name === agentName);
+    if (!found) {
+      throw new Error(`Custom agent "${agentName}" not found.`);
+    }
+    if (!group.members.some((m) => m.name === found.name)) {
+      const now = Date.now();
+      group.members.push({
+        name: found.name,
+        description: found.description,
+        avatarText: found.avatarText,
+        avatarColor: found.avatarColor,
+        source: found.source,
+        isAdmin: false,
+        seenAdminStatus: null,
+        seenAdminPromptVersion: 0,
+        conversationId: null,
+        fallbackMode: false,
+        seenAnnouncementVersion: -1,
+        // Start from 0 so newly invited agents share the group's concise conversation history
+        lastSeenMsgIndex: 0,
+      });
+      group.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `已邀请 ${found.name} 加入群聊`,
+        timestamp: now,
+      });
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Invited ${found.name}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_remove_agent') {
+    const group = getGroup(args.groupId);
+    const agentName = String(args.agentName || '').trim();
+    const before = group.members.length;
+    group.members = group.members.filter((m) => m.name !== agentName);
+    if (group.members.length !== before) {
+      // Clean up any pending assignment-review batches referencing this removed member
+      group.pendingReviews = (group.pendingReviews || [])
+        .filter((b) => b.adminName !== agentName)
+        .map((b) => ({
+          ...b,
+          pendingAssignees: (b.pendingAssignees || []).filter((n) => n !== agentName),
+        }))
+        .filter((b) => b.pendingAssignees.length > 0);
+      const now = Date.now();
+      group.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `${agentName} 已移出群聊`,
+        timestamp: now,
+      });
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Removed ${agentName}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_upload_file') {
+    const group = getGroup(args.groupId);
+    const fileName = String(args.fileName || '').trim();
+    const summary = String(args.summary || '').trim();
+    const base64 = String(args.contentBase64 || '');
+    const buffer = Buffer.from(base64, 'base64');
+    if (buffer.length > MAX_UPLOAD_BYTES) {
+      throw new Error('文件大小超过 5 MB 限制。');
+    }
+
+    const record = upsertGroupFile(group, {
+      name: fileName,
+      buffer,
+      summary,
+      uploader: '我',
+    });
+
+    const now = Date.now();
+    const isImg = isImageFile(record.name);
+    const metaItem = {
+      id: record.id,
+      name: record.name,
+      summary: record.summary,
+      size: record.size,
+      uploader: record.uploader,
+    };
+    group.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user',
+      sender: '我',
+      text: isImg ? '' : `上传了群文件：${record.name}`,
+      images: isImg ? [metaItem] : [],
+      attachments: isImg ? [] : [metaItem],
+      timestamp: now,
+    });
+    group.updatedAt = now;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Uploaded ${record.name}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_read_file') {
+    const group = getGroup(args.groupId);
+    const fileId = String(args.fileId || '').trim();
+    const record = (group.files || []).find((f) => f.id === fileId);
+    const result = readFileForPreview(record);
+    return {
+      content: [{ type: 'text', text: `Read ${record.name}` }],
+      structuredContent: { file: result },
+    };
+  }
+
+  if (name === 'gc_delete_file') {
+    const group = getGroup(args.groupId);
+    const fileId = String(args.fileId || '').trim();
+    const record = (group.files || []).find((f) => f.id === fileId);
+    if (record) {
+      try {
+        if (record.path && fs.existsSync(record.path)) {
+          fs.unlinkSync(record.path);
+        }
+      } catch {
+        // ignore
+      }
+      group.files = group.files.filter((f) => f.id !== fileId);
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'Deleted file' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_update_announcement') {
+    const group = getGroup(args.groupId);
+    const nextText = String(args.announcement || '').trim().slice(0, 24000);
+    const prevText = (group.announcement || '').trim();
+    if (nextText !== prevText) {
+      const now = Date.now();
+      group.announcement = nextText;
+      group.announcementVersion = (Number(group.announcementVersion) || 0) + 1;
+      syncAnnouncementFileToDisk(group);
+      group.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: nextText ? '群公告已更新（所有群成员将按最新项目介绍执行）' : '群公告已清空',
+        timestamp: now,
+      });
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'Updated announcement' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_set_member_admin') {
+    const group = getGroup(args.groupId);
+    const agentName = String(args.agentName || '').trim();
+    const nextAdmin = Boolean(args.isAdmin);
+    const member = group.members.find((m) => m.name === agentName);
+    if (!member) {
+      throw new Error(`Member "${agentName}" is not in this group.`);
+    }
+    if (Boolean(member.isAdmin) !== nextAdmin) {
+      const now = Date.now();
+      member.isAdmin = nextAdmin;
+      if (!nextAdmin) {
+        group.pendingReviews = (group.pendingReviews || []).filter(
+          (b) => b.adminName !== member.name,
+        );
+      }
+      group.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: nextAdmin
+          ? `已将 ${member.name} 设为群管理员（可 @ 成员派发任务并在对方回复后自动验收）`
+          : `已取消 ${member.name} 的群管理员身份`,
+        timestamp: now,
+      });
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Set ${member.name} admin=${nextAdmin}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_send_message') {
+    const group = getGroup(args.groupId);
+    const text = String(args.text || '').trim();
+    if (!text) {
+      return {
+        content: [{ type: 'text', text: 'Empty message' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const now = Date.now();
+    group.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user',
+      sender: '我',
+      text,
+      timestamp: now,
+    });
+    group.updatedAt = now;
+    group.unreadCount = 0;
+
+    if (group.members.length === 0) {
+      group.messages.push({
+        id: `m_${now + 1}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: '群里还没有 AI 成员，请点击右侧「+ 添加」拉 Custom Agent 入群',
+        timestamp: now + 1,
+      });
+      saveState();
+      return {
+        content: [{ type: 'text', text: 'No members in group' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const targetMessageIndex = group.messages.length;
+    saveState();
+
+    const mentioned = findMentionedMembers(text, group.members);
+    const targets = mentioned.length > 0 ? mentioned : [...group.members];
+
+    const pSet = getPendingSet(group.id);
+    for (const member of targets) {
+      pSet.add(member.name);
+      enqueueForAgent(group.id, member.name, () =>
+        runAgentReply(group.id, member.name, targetMessageIndex),
+      );
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Sent message to ${targets.map((t) => t.name).join(', ')}`,
+        },
+      ],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_add_friend') {
+    if (!Array.isArray(state.dms)) state.dms = [];
+    const agentName = String(args.agentName || '').trim();
+    const available = scanCustomAgents();
+    const found = available.find((a) => a.name === agentName);
+    if (!found) {
+      throw new Error(`Custom agent "${agentName}" not found.`);
+    }
+    let dm = state.dms.find((d) => d.agentName === found.name);
+    if (!dm) {
+      dm = makeNewDm(found, { mode: 'standalone', title: '新对话' });
+      state.dms.unshift(dm);
+    } else {
+      dm.description = found.description;
+      dm.avatarText = found.avatarText;
+      dm.avatarColor = found.avatarColor;
+      dm.source = found.source;
+      dm.unreadCount = 0;
+    }
+    state.activeChatType = 'dm';
+    state.activeDmId = dm.id;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Opened direct chat with ${found.name}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_open_dm_from_group') {
+    if (!Array.isArray(state.dms)) state.dms = [];
+    const group = getGroup(args.groupId);
+    const agentName = String(args.agentName || '').trim();
+    const available = scanCustomAgents();
+    const memberFallback = group.members.find((m) => m.name === agentName);
+    const agentDef = available.find((a) => a.name === agentName) || memberFallback;
+    if (!agentDef) {
+      throw new Error(`Agent "${agentName}" not found.`);
+    }
+
+    const now = Date.now();
+    let dm = state.dms.find((d) => d.agentName === agentDef.name);
+    let targetSession = null;
+
+    if (!dm) {
+      dm = makeNewDm(agentDef, { mode: 'from_group', sourceGroup: group });
+      state.dms.unshift(dm);
+      targetSession = dm.sessions[0];
+    } else {
+      dm.description = agentDef.description || dm.description;
+      dm.avatarText = agentDef.avatarText || dm.avatarText;
+      dm.avatarColor = agentDef.avatarColor || dm.avatarColor;
+      dm.source = agentDef.source || dm.source;
+
+      // Check if an existing from_group session for this group can be refreshed or reused
+      const existingFromGroup = [...(dm.sessions || [])]
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        .find((s) => s.mode === 'from_group' && s.sourceGroupId === group.id);
+
+      const currentAnnVer = Number(group.announcementVersion) || 0;
+      const currentMsgCount = (group.messages || []).length;
+
+      if (
+        existingFromGroup &&
+        (existingFromGroup.messages || []).every((m) => m.role === 'system') &&
+        !existingFromGroup.conversationId
+      ) {
+        // Refresh empty from_group session with latest group snapshot
+        existingFromGroup.sourceGroupName = group.name || '群聊';
+        existingFromGroup.workspaceDir = (group.workspaceDir || '').trim();
+        existingFromGroup.sourceGroupMsgCount = currentMsgCount;
+        existingFromGroup.sourceGroupAnnVer = currentAnnVer;
+        existingFromGroup.seededAnnouncement = (group.announcement || '').trim();
+        existingFromGroup.seededGroupTranscript = formatGroupHistoryForDm(group);
+        existingFromGroup.seededGroupFilesNote = formatGroupFilesNoteForDm(group);
+        existingFromGroup.title = `来自「${existingFromGroup.sourceGroupName}」`;
+        existingFromGroup.updatedAt = now;
+        targetSession = existingFromGroup;
+      } else if (
+        existingFromGroup &&
+        existingFromGroup.sourceGroupMsgCount === currentMsgCount &&
+        existingFromGroup.sourceGroupAnnVer === currentAnnVer &&
+        (existingFromGroup.workspaceDir || '') === (group.workspaceDir || '')
+      ) {
+        // Group hasn't changed since this session was opened -> reuse it
+        targetSession = existingFromGroup;
+      } else {
+        targetSession = makeNewDmSession({ mode: 'from_group', sourceGroup: group });
+        dm.sessions.unshift(targetSession);
+      }
+      dm.activeSessionId = targetSession.id;
+      dm.updatedAt = now;
+      dm.unreadCount = 0;
+    }
+
+    state.activeChatType = 'dm';
+    state.activeDmId = dm.id;
+    saveState();
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Opened DM with ${dm.agentName} from group ${group.name}`,
+        },
+      ],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_select_dm') {
+    const dmId = String(args.dmId || '').trim();
+    const found = (state.dms || []).find((d) => d.id === dmId);
+    if (found) {
+      state.activeChatType = 'dm';
+      state.activeDmId = found.id;
+      found.unreadCount = 0;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'OK' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_delete_dm') {
+    const dmId = String(args.dmId || '').trim();
+    state.dms = (state.dms || []).filter((d) => d.id !== dmId);
+    for (const key of Array.from(pendingDmSessions)) {
+      if (key.startsWith(`${dmId}::`)) {
+        pendingDmSessions.delete(key);
+      }
+    }
+    try {
+      fs.rmSync(getDmRootDir(dmId), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    if (state.activeDmId === dmId) {
+      state.activeDmId = state.dms[0]?.id || null;
+      if (state.activeChatType === 'dm') {
+        state.activeChatType = 'group';
+      }
+    }
+    saveState();
+    return {
+      content: [{ type: 'text', text: 'Deleted DM' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_create_session') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const rawTitle = String(args.title || '').trim();
+    const session = makeNewDmSession({
+      mode: 'standalone',
+      title: rawTitle || '新对话',
+    });
+    dm.sessions.unshift(session);
+    dm.activeSessionId = session.id;
+    dm.updatedAt = session.createdAt;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Created session ${session.title}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_select_session') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const sessionId = String(args.sessionId || '').trim();
+    const found = (dm.sessions || []).find((s) => s.id === sessionId);
+    if (found) {
+      dm.activeSessionId = found.id;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'OK' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_delete_session') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const sessionId = String(args.sessionId || '').trim();
+    dm.sessions = (dm.sessions || []).filter((s) => s.id !== sessionId);
+    pendingDmSessions.delete(`${dm.id}::${sessionId}`);
+    try {
+      fs.rmSync(getDmSessionFilesDir(dm.id, sessionId), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    if (dm.sessions.length === 0) {
+      const fresh = makeNewDmSession({ mode: 'standalone', title: '新对话' });
+      dm.sessions.push(fresh);
+      dm.activeSessionId = fresh.id;
+    } else if (dm.activeSessionId === sessionId) {
+      const sorted = [...dm.sessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      dm.activeSessionId = sorted[0].id;
+    }
+    saveState();
+    return {
+      content: [{ type: 'text', text: 'Deleted session' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_send_message') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const session = getDmSession(dm, args.sessionId);
+    const text = String(args.text || '').trim();
+    if (!text) {
+      return {
+        content: [{ type: 'text', text: 'Empty message' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const now = Date.now();
+    session.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user',
+      sender: '我',
+      text,
+      timestamp: now,
+    });
+    if (session.mode === 'standalone' && session.title === '新对话') {
+      const cleanTitle = text.replace(/\s+/g, ' ').trim();
+      session.title = cleanTitle.length > 20 ? cleanTitle.slice(0, 19) + '…' : cleanTitle;
+    }
+    session.updatedAt = now;
+    dm.updatedAt = now;
+    dm.unreadCount = 0;
+    saveState();
+
+    const key = `${dm.id}::${session.id}`;
+    pendingDmSessions.add(key);
+    enqueueForDmSession(dm.id, session.id, () => runDmReply(dm.id, session.id, text));
+
+    return {
+      content: [{ type: 'text', text: `Sent DM to ${dm.agentName}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_read_file') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const session = getDmSession(dm, args.sessionId);
+    const fileId = String(args.fileId || '').trim();
+    const record = (session.files || []).find((f) => f.id === fileId);
+    const result = readFileForPreview(record);
+    return {
+      content: [{ type: 'text', text: `Read ${record.name}` }],
+      structuredContent: { file: result },
+    };
+  }
+
+  if (name === 'gc_update_workspace') {
+    const scope = String(args.scope || 'group');
+    const validated = validateWorkspaceDir(args.workspaceDir || '');
+    const now = Date.now();
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      const prev = (session.workspaceDir || '').trim();
+      if (validated !== prev) {
+        session.workspaceDir = validated;
+        session.messages.push({
+          id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'system',
+          sender: 'system',
+          text: validated
+            ? `已设置当前会话工作区：${validated}`
+            : '已清空当前会话工作区（恢复默认工作区）',
+          timestamp: now,
+        });
+        session.updatedAt = now;
+        dm.updatedAt = now;
+        saveState();
+      }
+      return {
+        content: [{ type: 'text', text: `Updated DM session workspace` }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const prev = (group.workspaceDir || '').trim();
+    if (validated !== prev) {
+      group.workspaceDir = validated;
+      group.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: validated
+          ? `已设置群工作区：${validated}`
+          : '已清空群工作区（恢复默认工作区）',
+        timestamp: now,
+      });
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Updated group workspace` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_pick_folder') {
+    const picked = await pickFolderDialog(String(args.initialDir || '').trim());
+    return {
+      content: [{ type: 'text', text: picked.canceled ? 'Canceled' : picked.path }],
+      structuredContent: picked,
+    };
+  }
+
+  if (name === 'gc_reveal_file') {
+    const scope = String(args.scope || 'group');
+    const openFolderOnly = Boolean(args.openFolderOnly);
+    const fileId = String(args.fileId || '').trim();
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      if (openFolderOnly || !fileId) {
+        const dir = getDmSessionFilesDir(dm.id, session.id);
+        const opened = revealInFileExplorer(dir, false);
+        return {
+          content: [{ type: 'text', text: `Opened ${opened}` }],
+          structuredContent: { ok: true, path: opened },
+        };
+      }
+      const record = (session.files || []).find((f) => f.id === fileId);
+      if (!record || !record.path) throw new Error('文件不存在。');
+      const opened = revealInFileExplorer(record.path, true);
+      return {
+        content: [{ type: 'text', text: `Revealed ${opened}` }],
+        structuredContent: { ok: true, path: opened },
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    if (openFolderOnly || !fileId) {
+      const dir = getGroupFilesDir(group.id);
+      const opened = revealInFileExplorer(dir, false);
+      return {
+        content: [{ type: 'text', text: `Opened ${opened}` }],
+        structuredContent: { ok: true, path: opened },
+      };
+    }
+    const record = (group.files || []).find((f) => f.id === fileId);
+    if (!record || !record.path) throw new Error('群文件不存在。');
+    const opened = revealInFileExplorer(record.path, true);
+    return {
+      content: [{ type: 'text', text: `Revealed ${opened}` }],
+      structuredContent: { ok: true, path: opened },
+    };
+  }
+
+  if (name === 'gc_open_agent_file') {
+    const agentName = String(args.agentName || '').trim();
+    const found = scanCustomAgents().find((a) => a.name === agentName);
+    if (!found || !found.filePath) {
+      throw new Error(`未找到角色 "${agentName}" 对应的 .md 文件。`);
+    }
+    const opened = openFileInEditor(found.filePath);
+    return {
+      content: [{ type: 'text', text: `Opened ${opened}` }],
+      structuredContent: { ok: true, path: opened },
+    };
+  }
+
+  if (name === 'gc_update_file_summary') {
+    const scope = String(args.scope || 'group');
+    const fileId = String(args.fileId || '').trim();
+    const nextSummary = String(args.summary || '').trim().slice(0, 500);
+
+    const syncMessagesSummary = (messages) => {
+      for (const m of messages || []) {
+        if (Array.isArray(m.attachments)) {
+          for (const a of m.attachments) {
+            if (a.id === fileId) a.summary = nextSummary;
+          }
+        }
+        if (Array.isArray(m.images)) {
+          for (const img of m.images) {
+            if (img.id === fileId) img.summary = nextSummary;
+          }
+        }
+      }
+    };
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      const record = (session.files || []).find((f) => f.id === fileId);
+      if (!record) throw new Error('文件不存在。');
+      record.summary = nextSummary;
+      syncMessagesSummary(session.messages);
+      saveState();
+      return {
+        content: [{ type: 'text', text: `Updated summary for ${record.name}` }],
+        structuredContent: { ...getPublicState(), updatedSummary: nextSummary },
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const record = (group.files || []).find((f) => f.id === fileId);
+    if (!record) throw new Error('群文件不存在。');
+    record.summary = nextSummary;
+    syncMessagesSummary(group.messages);
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Updated summary for ${record.name}` }],
+      structuredContent: { ...getPublicState(), updatedSummary: nextSummary },
+    };
+  }
+
+  throw new Error(`Unknown tool: ${name}`);
+});
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

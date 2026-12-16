@@ -1,0 +1,14 @@
+{
+  "name": "agent-group-chat",
+  "displayName": "Agent Group Chat",
+  "version": "1.0.0",
+  "author": "DaoShiLao8official",
+  "repository": "https://github.com/DaoShiLao8official/agent-wechat",
+  "description": "WeChat-style multi-agent group chat & direct messaging MCP App plugin for Google Antigravity, powered by local official agy CLI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Agent Group Chat panel",
+    "Show me how to add custom agents to the group",
+    "Open Agent Group Chat"
+  ]
+}

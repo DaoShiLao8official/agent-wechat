@@ -1,0 +1,2557 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+
+const app = new App({ name: 'Agent Group Chat', version: '0.4.0' }, {});
+
+const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+const uiState = {
+  activeChatType: 'group', // 'group' | 'dm'
+  activeChatId: '',
+  activeGroupId: '',
+  activeDmId: '',
+  chatList: [],
+  groups: [],
+  activeGroup: {
+    id: '',
+    name: 'Agent 群聊',
+    workspaceDir: '',
+    announcement: '',
+    members: [],
+    messages: [],
+    files: [],
+    pendingAgents: [],
+  },
+  activeDm: null,
+  hasAnyPending: false,
+  availableAgents: [],
+  agentsDir: '',
+  defaultWorkspaceDir: '',
+  searchQuery: '',
+  leftOpen: window.innerWidth > 780,
+  rightOpen: window.innerWidth > 620,
+  plusMenuOpen: false,
+  mentionOpen: false,
+  mentionStartIndex: -1,
+  mentionQuery: '',
+  mentionActiveIdx: 0,
+  mentionCandidates: [],
+  modal: null, // null | 'invite' | 'add_friend' | 'agent_card' | 'create_group' | 'upload_file' | 'preview_file' | 'edit_announcement' | 'edit_workspace'
+  workspaceModalScope: 'group', // 'group' | 'dm'
+  cardAgentName: '',
+  previewFile: null,
+  previewFileScope: 'group',
+  previewFileId: '',
+  editingFileSummary: false,
+  previewLoading: false,
+  previewError: '',
+  uploading: false,
+  sending: false,
+};
+
+let pollTimer = null;
+const imageDataCache = new Map(); // cacheKey -> dataUrl | 'loading' | 'error'
+
+function applyThemeContext(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.setAttribute('data-theme', ctx.theme);
+  }
+  if (ctx.styles?.variables) {
+    applyHostStyleVariables(ctx.styles.variables);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatMessageHtml(text) {
+  const escaped = escapeHtml(text || '');
+  const blocks = [];
+  const withCodeBlocks = escaped.replace(/```[\w-]*\n?([\s\S]*?)```/g, (_, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
+    return `@@BLOCK_${idx}@@`;
+  });
+  let formatted = withCodeBlocks
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  formatted = formatted.replace(/@@BLOCK_(\d+)@@/g, (_, i) => blocks[Number(i)] || '');
+  return formatted;
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getFileBadge(fileName) {
+  const ext = (String(fileName || '').split('.').pop() || '').toLowerCase();
+  if (ext === 'md' || ext === 'markdown') return { label: 'MD', cls: 'md' };
+  if (ext === 'pdf') return { label: 'PDF', cls: 'pdf' };
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext)) {
+    return { label: 'IMG', cls: 'img' };
+  }
+  return { label: (ext || 'FILE').slice(0, 4).toUpperCase(), cls: '' };
+}
+
+function formatChatTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${hh}:${mm}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return `昨天 ${hh}:${mm}`;
+  }
+  const diffDays = Math.floor((now - d) / (24 * 3600 * 1000));
+  if (diffDays >= 0 && diffDays < 7) {
+    return `${WEEKDAYS[d.getDay()]} ${hh}:${mm}`;
+  }
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+}
+
+function formatListTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${hh}:${mm}`;
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return `昨天 ${hh}:${mm}`;
+  }
+  const diffDays = Math.floor((now - d) / (24 * 3600 * 1000));
+  if (diffDays >= 0 && diffDays < 7) {
+    return WEEKDAYS[d.getDay()];
+  }
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const da = String(d.getDate()).padStart(2, '0');
+  return `${mo}/${da}`;
+}
+
+function getCurrentMessages() {
+  if (uiState.activeChatType === 'dm') {
+    return uiState.activeDm?.activeSession?.messages || [];
+  }
+  return uiState.activeGroup.messages || [];
+}
+
+function getActiveViewKey() {
+  if (uiState.activeChatType === 'dm') {
+    return `dm:${uiState.activeDmId}:${uiState.activeDm?.activeSessionId || ''}`;
+  }
+  return `group:${uiState.activeGroupId}`;
+}
+
+function updateState(next) {
+  if (!next || typeof next !== 'object') return;
+  const prevViewKey = getActiveViewKey();
+  const prevMsgCount = getCurrentMessages().length;
+
+  if (next.activeChatType === 'dm' || next.activeChatType === 'group') {
+    uiState.activeChatType = next.activeChatType;
+  }
+  if (next.activeChatId) uiState.activeChatId = next.activeChatId;
+  if (next.activeGroupId) uiState.activeGroupId = next.activeGroupId;
+  if ('activeDmId' in next) uiState.activeDmId = next.activeDmId || '';
+  if (Array.isArray(next.groups)) uiState.groups = next.groups;
+  if (Array.isArray(next.chatList)) {
+    uiState.chatList = next.chatList;
+  } else if (Array.isArray(next.groups)) {
+    uiState.chatList = next.groups.map((g) => ({ type: 'group', ...g }));
+  }
+
+  if (next.activeGroup && typeof next.activeGroup === 'object') {
+    uiState.activeGroup = {
+      id: next.activeGroup.id || uiState.activeGroupId,
+      name: next.activeGroup.name || 'Agent 群聊',
+      workspaceDir: typeof next.activeGroup.workspaceDir === 'string' ? next.activeGroup.workspaceDir : '',
+      announcement: typeof next.activeGroup.announcement === 'string' ? next.activeGroup.announcement : '',
+      members: Array.isArray(next.activeGroup.members) ? next.activeGroup.members : [],
+      messages: Array.isArray(next.activeGroup.messages) ? next.activeGroup.messages : [],
+      files: Array.isArray(next.activeGroup.files) ? next.activeGroup.files : [],
+      pendingAgents: Array.isArray(next.activeGroup.pendingAgents)
+        ? next.activeGroup.pendingAgents
+        : [],
+    };
+  }
+
+  if ('activeDm' in next) {
+    uiState.activeDm = next.activeDm || null;
+  }
+
+  uiState.hasAnyPending = Boolean(
+    next.hasAnyPending ||
+      uiState.activeGroup.pendingAgents.length > 0 ||
+      uiState.activeDm?.activeSession?.isPending,
+  );
+  if (Array.isArray(next.availableAgents)) uiState.availableAgents = next.availableAgents;
+  if (next.agentsDir) uiState.agentsDir = next.agentsDir;
+  if (next.defaultWorkspaceDir) uiState.defaultWorkspaceDir = next.defaultWorkspaceDir;
+
+  render();
+
+  const nextViewKey = getActiveViewKey();
+  const nextMsgCount = getCurrentMessages().length;
+  if (nextViewKey !== prevViewKey) {
+    closeMentionPopup();
+  }
+  if (nextViewKey !== prevViewKey || nextMsgCount > prevMsgCount) {
+    scrollToBottom();
+  }
+
+  ensurePolling();
+}
+
+function ensurePolling() {
+  if (uiState.hasAnyPending) {
+    if (!pollTimer) {
+      pollTimer = setInterval(async () => {
+        try {
+          const res = await app.callServerTool({ name: 'gc_get_state', arguments: {} });
+          if (res?.structuredContent) {
+            updateState(res.structuredContent);
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }, 650);
+    }
+  } else if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+async function refreshState() {
+  try {
+    const res = await app.callServerTool({ name: 'gc_get_state', arguments: {} });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function createGroup(name, workspaceDir = '') {
+  const res = await app.callServerTool({
+    name: 'gc_create_group',
+    arguments: { name: name || '', workspaceDir: workspaceDir || '' },
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '创建群聊失败');
+  }
+  if (res?.structuredContent) {
+    uiState.modal = null;
+    updateState(res.structuredContent);
+    if (window.innerWidth <= 780) {
+      uiState.leftOpen = false;
+      renderLeftPane();
+    }
+  }
+}
+
+async function saveWorkspace(scope, workspaceDir) {
+  const args =
+    scope === 'dm'
+      ? {
+          scope: 'dm',
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          workspaceDir: workspaceDir || '',
+        }
+      : {
+          scope: 'group',
+          groupId: uiState.activeGroupId,
+          workspaceDir: workspaceDir || '',
+        };
+  const res = await app.callServerTool({
+    name: 'gc_update_workspace',
+    arguments: args,
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '保存工作区失败');
+  }
+  if (res?.structuredContent) {
+    uiState.modal = null;
+    updateState(res.structuredContent);
+  }
+}
+
+async function pickFolder(initialDir = '') {
+  const res = await app.callServerTool({
+    name: 'gc_pick_folder',
+    arguments: { initialDir: initialDir || '' },
+  });
+  return res?.structuredContent || { canceled: true, path: '' };
+}
+
+async function revealFile(scope, fileId = '', openFolderOnly = false) {
+  try {
+    const args =
+      scope === 'dm'
+        ? {
+            scope: 'dm',
+            dmId: uiState.activeDmId,
+            sessionId: uiState.activeDm?.activeSessionId || '',
+            fileId,
+            openFolderOnly,
+          }
+        : {
+            scope: 'group',
+            groupId: uiState.activeGroupId,
+            fileId,
+            openFolderOnly,
+          };
+    await app.callServerTool({
+      name: 'gc_reveal_file',
+      arguments: args,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function selectGroup(groupId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_select_group',
+      arguments: { groupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+      if (window.innerWidth <= 780) {
+        uiState.leftOpen = false;
+        renderLeftPane();
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteGroup(groupId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_delete_group',
+      arguments: { groupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function inviteAgent(agentName) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_invite_agent',
+      arguments: { agentName, groupId: uiState.activeGroupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function removeAgent(agentName) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_remove_agent',
+      arguments: { agentName, groupId: uiState.activeGroupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function uploadGroupFile(file, summary) {
+  if (!file) return;
+  uiState.uploading = true;
+  try {
+    const base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        const comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('读取文件失败'));
+      reader.readAsDataURL(file);
+    });
+
+    const res = await app.callServerTool({
+      name: 'gc_upload_file',
+      arguments: {
+        groupId: uiState.activeGroupId,
+        fileName: file.name,
+        summary: summary || '',
+        contentBase64: base64,
+      },
+    });
+    if (res?.structuredContent) {
+      uiState.modal = null;
+      updateState(res.structuredContent);
+      scrollToBottom();
+    }
+  } finally {
+    uiState.uploading = false;
+  }
+}
+
+async function openFilePreview(fileId) {
+  uiState.modal = 'preview_file';
+  uiState.previewFile = null;
+  uiState.previewFileScope = 'group';
+  uiState.previewFileId = fileId;
+  uiState.editingFileSummary = false;
+  uiState.previewLoading = true;
+  uiState.previewError = '';
+  renderModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_read_file',
+      arguments: { groupId: uiState.activeGroupId, fileId },
+    });
+    if (res?.structuredContent?.file) {
+      uiState.previewFile = res.structuredContent.file;
+    } else {
+      uiState.previewError = '无法读取该文件内容。';
+    }
+  } catch (err) {
+    uiState.previewError = err?.message || '读取文件失败。';
+  } finally {
+    uiState.previewLoading = false;
+    renderModal();
+  }
+}
+
+async function saveFileSummary(scope, fileId, summary) {
+  const args =
+    scope === 'dm'
+      ? {
+          scope: 'dm',
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          fileId,
+          summary,
+        }
+      : {
+          scope: 'group',
+          groupId: uiState.activeGroupId,
+          fileId,
+          summary,
+        };
+  const res = await app.callServerTool({
+    name: 'gc_update_file_summary',
+    arguments: args,
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '保存概要失败');
+  }
+  if (uiState.previewFile && uiState.previewFile.id === fileId) {
+    uiState.previewFile = {
+      ...uiState.previewFile,
+      summary: res?.structuredContent?.updatedSummary ?? summary.trim(),
+    };
+  }
+  uiState.editingFileSummary = false;
+  if (res?.structuredContent) {
+    updateState(res.structuredContent);
+  } else {
+    renderModal();
+  }
+}
+
+async function deleteGroupFile(fileId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_delete_file',
+      arguments: { groupId: uiState.activeGroupId, fileId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function saveAnnouncement(announcement) {
+  const res = await app.callServerTool({
+    name: 'gc_update_announcement',
+    arguments: { groupId: uiState.activeGroupId, announcement },
+  });
+  if (res?.structuredContent) {
+    uiState.modal = null;
+    updateState(res.structuredContent);
+  }
+}
+
+async function setMemberAdmin(agentName, isAdmin) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_set_member_admin',
+      arguments: { groupId: uiState.activeGroupId, agentName, isAdmin },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function addFriend(agentName) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_add_friend',
+      arguments: { agentName },
+    });
+    if (res?.structuredContent) {
+      uiState.modal = null;
+      updateState(res.structuredContent);
+      if (window.innerWidth <= 780) {
+        uiState.leftOpen = false;
+        renderLeftPane();
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function openDmFromGroup(groupId, agentName) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_open_dm_from_group',
+      arguments: { groupId, agentName },
+    });
+    if (res?.structuredContent) {
+      uiState.modal = null;
+      updateState(res.structuredContent);
+      if (window.innerWidth <= 780) {
+        uiState.leftOpen = false;
+        renderLeftPane();
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function selectDm(dmId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_select_dm',
+      arguments: { dmId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+      if (window.innerWidth <= 780) {
+        uiState.leftOpen = false;
+        renderLeftPane();
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteDm(dmId) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_delete_dm',
+      arguments: { dmId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function createDmSession() {
+  if (!uiState.activeDmId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_dm_create_session',
+      arguments: { dmId: uiState.activeDmId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function selectDmSession(sessionId) {
+  if (!uiState.activeDmId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_dm_select_session',
+      arguments: { dmId: uiState.activeDmId, sessionId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteDmSession(sessionId) {
+  if (!uiState.activeDmId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_dm_delete_session',
+      arguments: { dmId: uiState.activeDmId, sessionId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function openDmFilePreview(fileId) {
+  if (!uiState.activeDmId || !uiState.activeDm?.activeSessionId) return;
+  uiState.modal = 'preview_file';
+  uiState.previewFile = null;
+  uiState.previewFileScope = 'dm';
+  uiState.previewFileId = fileId;
+  uiState.editingFileSummary = false;
+  uiState.previewLoading = true;
+  uiState.previewError = '';
+  renderModal();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_dm_read_file',
+      arguments: {
+        dmId: uiState.activeDmId,
+        sessionId: uiState.activeDm.activeSessionId,
+        fileId,
+      },
+    });
+    if (res?.structuredContent?.file) {
+      uiState.previewFile = res.structuredContent.file;
+    } else {
+      uiState.previewError = '无法读取该文件内容。';
+    }
+  } catch (err) {
+    uiState.previewError = err?.message || '读取文件失败。';
+  } finally {
+    uiState.previewLoading = false;
+    renderModal();
+  }
+}
+
+function toFileUri(filePath) {
+  if (!filePath) return '';
+  const normalized = String(filePath).replace(/\\/g, '/');
+  const encoded = normalized
+    .split('/')
+    .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+async function openAgentConfigFile(agentName, filePath) {
+  // 1. Try opening directly inside Antigravity's built-in file tab (works in aux_pane)
+  if (filePath) {
+    try {
+      const res = await app.request(
+        {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri: toFileUri(filePath) },
+        },
+        z.object({ isError: z.boolean().optional() }).passthrough(),
+      );
+      if (res && !res.isError) {
+        return;
+      }
+    } catch {
+      // Fallback for global view or hosts without toggle-aux-pane
+    }
+  }
+  // 2. Fallback: open the .md file in the local editor via server tool
+  await app.callServerTool({
+    name: 'gc_open_agent_file',
+    arguments: { agentName },
+  });
+}
+
+function openAgentCard(agentName) {
+  uiState.cardAgentName = agentName;
+  uiState.modal = 'agent_card';
+  renderModal();
+}
+
+async function sendMessage() {
+  const input = document.getElementById('composer-input');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text || uiState.sending) return;
+
+  uiState.sending = true;
+  closeMentionPopup();
+  input.value = '';
+  syncSendButtonState();
+
+  try {
+    let res;
+    if (uiState.activeChatType === 'dm' && uiState.activeDmId) {
+      res = await app.callServerTool({
+        name: 'gc_dm_send_message',
+        arguments: {
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          text,
+        },
+      });
+    } else {
+      res = await app.callServerTool({
+        name: 'gc_send_message',
+        arguments: { text, groupId: uiState.activeGroupId },
+      });
+    }
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } finally {
+    uiState.sending = false;
+    syncSendButtonState();
+    scrollToBottom();
+  }
+}
+
+function closeMentionPopup() {
+  if (!uiState.mentionOpen) return;
+  uiState.mentionOpen = false;
+  uiState.mentionStartIndex = -1;
+  uiState.mentionQuery = '';
+  uiState.mentionActiveIdx = 0;
+  uiState.mentionCandidates = [];
+  renderMentionPopup();
+}
+
+function updateMentionStateFromInput() {
+  const input = document.getElementById('composer-input');
+  if (!input || uiState.activeChatType !== 'group') {
+    closeMentionPopup();
+    return;
+  }
+  const members = uiState.activeGroup.members || [];
+  if (members.length === 0) {
+    closeMentionPopup();
+    return;
+  }
+
+  const cursor = input.selectionStart ?? input.value.length;
+  const beforeCursor = input.value.slice(0, cursor);
+  const match = beforeCursor.match(/(?:^|[^A-Za-z0-9_.-])@([^\s@]*)$/);
+  if (!match) {
+    closeMentionPopup();
+    return;
+  }
+
+  const query = (match[1] || '').toLowerCase();
+  const atIndex = cursor - (match[1] || '').length - 1;
+  const filtered = members.filter((m) => {
+    if (!query) return true;
+    return (
+      (m.name || '').toLowerCase().includes(query) ||
+      (m.description || '').toLowerCase().includes(query)
+    );
+  });
+
+  if (filtered.length === 0) {
+    closeMentionPopup();
+    return;
+  }
+
+  const queryChanged = query !== uiState.mentionQuery || atIndex !== uiState.mentionStartIndex;
+  uiState.mentionOpen = true;
+  uiState.mentionStartIndex = atIndex;
+  uiState.mentionQuery = query;
+  uiState.mentionCandidates = filtered;
+  if (queryChanged || uiState.mentionActiveIdx >= filtered.length) {
+    uiState.mentionActiveIdx = 0;
+  }
+  renderMentionPopup();
+}
+
+function selectMentionCandidate(memberName) {
+  const input = document.getElementById('composer-input');
+  if (!input || !memberName) return;
+  const start = uiState.mentionStartIndex;
+  const cursor = input.selectionStart ?? input.value.length;
+  if (start >= 0 && start <= cursor) {
+    const inserted = `@${memberName} `;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(cursor);
+    input.value = before + inserted + after;
+    const nextPos = before.length + inserted.length;
+    input.focus();
+    input.setSelectionRange(nextPos, nextPos);
+  }
+  closeMentionPopup();
+  syncSendButtonState();
+}
+
+function renderMentionPopup() {
+  const popup = document.getElementById('wx-mention-popup');
+  if (!popup) return;
+  if (
+    !uiState.mentionOpen ||
+    uiState.activeChatType !== 'group' ||
+    uiState.mentionCandidates.length === 0
+  ) {
+    popup.classList.remove('open');
+    popup.innerHTML = '';
+    return;
+  }
+
+  popup.classList.add('open');
+  popup.innerHTML = '';
+  uiState.mentionCandidates.forEach((member, idx) => {
+    const item = document.createElement('div');
+    item.className = `wx-mention-item${idx === uiState.mentionActiveIdx ? ' active' : ''}`;
+    item.innerHTML = `
+      <div class="wx-mention-avatar" style="background:${escapeHtml(member.avatarColor || '#2563EB')}">${escapeHtml(member.avatarText || 'AI')}</div>
+      <div class="wx-mention-name">${escapeHtml(member.name)}</div>
+      ${member.isAdmin ? '<span class="wx-admin-tag">管理员</span>' : ''}
+    `;
+    item.addEventListener('mouseenter', () => {
+      if (uiState.mentionActiveIdx !== idx) {
+        uiState.mentionActiveIdx = idx;
+        popup.querySelectorAll('.wx-mention-item').forEach((el, i) => {
+          el.classList.toggle('active', i === idx);
+        });
+      }
+    });
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      selectMentionCandidate(member.name);
+    });
+    popup.appendChild(item);
+  });
+
+  const activeEl = popup.querySelector('.wx-mention-item.active');
+  if (activeEl) {
+    activeEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function insertMention(agentName) {
+  const input = document.getElementById('composer-input');
+  if (!input) return;
+  const token = `@${agentName} `;
+  if (!input.value.includes(token)) {
+    input.value = (input.value ? input.value.trimEnd() + ' ' : '') + token;
+  }
+  input.focus();
+  syncSendButtonState();
+}
+
+function syncSendButtonState() {
+  const input = document.getElementById('composer-input');
+  const sendBtn = document.getElementById('send-btn');
+  if (!sendBtn || !input) return;
+  const hasText = input.value.trim().length > 0;
+  sendBtn.disabled = uiState.sending || !hasText;
+  sendBtn.classList.toggle('ready', hasText && !uiState.sending);
+}
+
+function scrollToBottom() {
+  const list = document.getElementById('message-list');
+  if (list) {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+function renderMosaicHtml(avatars) {
+  const list =
+    Array.isArray(avatars) && avatars.length > 0
+      ? avatars.slice(0, 9)
+      : [{ avatarText: '群', avatarColor: '#07c160' }];
+  const colsClass = list.length <= 1 ? 'cols-1' : list.length <= 4 ? 'cols-2' : 'cols-3';
+  const cells = list
+    .map(
+      (a) =>
+        `<div class="wx-mosaic-cell" style="background:${escapeHtml(a.avatarColor)}">${escapeHtml(a.avatarText)}</div>`,
+    )
+    .join('');
+  return `<div class="wx-mosaic ${colsClass}">${cells}</div>`;
+}
+
+let shellMounted = false;
+
+function mountShell() {
+  if (shellMounted) return;
+  shellMounted = true;
+  const root = document.getElementById('root');
+  root.innerHTML = `
+    <div class="wx-shell">
+      <aside class="wx-left-pane" id="wx-left-pane">
+        <div class="wx-left-top">
+          <div class="wx-search-wrap">
+            <svg class="wx-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"></circle>
+              <path d="M20 20l-3.5-3.5" stroke-linecap="round"></path>
+            </svg>
+            <input id="wx-search-input" class="wx-search-input" type="text" placeholder="搜索" />
+          </div>
+          <div class="wx-plus-wrap" id="wx-plus-wrap">
+            <button class="wx-create-group-btn" id="wx-create-group-btn" type="button" title="发起群聊 / 添加好友">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M12 5v14M5 12h14" stroke-linecap="round"></path>
+              </svg>
+            </button>
+            <div class="wx-plus-menu" id="wx-plus-menu">
+              <button class="wx-plus-menu-item" id="wx-menu-create-group" type="button">发起群聊</button>
+              <button class="wx-plus-menu-item" id="wx-menu-add-friend" type="button">添加好友</button>
+            </div>
+          </div>
+        </div>
+        <div class="wx-group-list" id="wx-group-list"></div>
+      </aside>
+
+      <div class="wx-main">
+        <header class="wx-topbar">
+          <div class="wx-topbar-left">
+            <button class="wx-icon-btn" id="toggle-left-btn" type="button" title="展开/收起会话列表">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+                <path d="M9 4v16"></path>
+              </svg>
+            </button>
+            <div class="wx-title" id="wx-title">Agent 群聊 (1)</div>
+            <span class="wx-topbar-badge" id="wx-topbar-badge" style="display:none"></span>
+          </div>
+          <button class="wx-icon-btn" id="toggle-right-btn" type="button" title="群成员与群文件">···</button>
+        </header>
+
+        <div class="wx-workspace">
+          <section class="wx-chat-col">
+            <main class="wx-message-list" id="message-list"></main>
+            <div class="wx-typing" id="typing-bar"></div>
+            <footer class="wx-composer">
+              <div class="wx-mention-popup" id="wx-mention-popup"></div>
+              <textarea
+                id="composer-input"
+                class="wx-textarea"
+                placeholder="输入消息，输入 @ 可选择群成员，Enter 发送"
+              ></textarea>
+              <div class="wx-composer-footer">
+                <button id="send-btn" class="wx-send-btn" type="button" disabled>发送</button>
+              </div>
+            </footer>
+          </section>
+
+          <aside class="wx-sidebar" id="wx-sidebar">
+            <div id="wx-sidebar-group" style="display:flex;flex-direction:column;gap:16px;">
+              <div class="wx-member-grid" id="wx-member-grid"></div>
+              <div class="wx-divider"></div>
+              <div class="wx-announcement-box" id="wx-announcement-box" title="点击编辑群公告（项目级 AGENTS.md）">
+                <div class="wx-section-title">群公告</div>
+                <div class="wx-announcement-row">
+                  <div class="wx-announcement-preview empty" id="wx-announcement-preview">群主未设置</div>
+                  <span class="wx-chevron">&rsaquo;</span>
+                </div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-announcement-box" id="wx-group-workspace-box" title="点击设置本群工作区目录（选填）">
+                <div class="wx-section-title">工作区</div>
+                <div class="wx-announcement-row">
+                  <div class="wx-workspace-preview empty" id="wx-group-workspace-preview">未指定（使用默认工作区）</div>
+                  <span class="wx-chevron">&rsaquo;</span>
+                </div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-files-section">
+                <div class="wx-files-header">
+                  <span class="wx-section-title" id="wx-files-title">群文件 (0)</span>
+                  <div class="wx-files-header-actions">
+                    <button class="wx-upload-link" id="wx-open-files-dir-btn" type="button" title="在资源管理器中打开群文件目录">目录</button>
+                    <button class="wx-upload-link" id="wx-upload-btn" type="button">+ 上传</button>
+                  </div>
+                </div>
+                <div class="wx-files-list" id="wx-files-list"></div>
+              </div>
+            </div>
+
+            <div id="wx-sidebar-dm" style="display:none;flex-direction:column;gap:16px;">
+              <div class="wx-dm-profile" id="wx-dm-profile"></div>
+              <div class="wx-divider"></div>
+              <div class="wx-announcement-box" id="wx-dm-workspace-box" title="点击设置当前私聊会话的工作区目录（选填）">
+                <div class="wx-section-title">工作区</div>
+                <div class="wx-announcement-row">
+                  <div class="wx-workspace-preview empty" id="wx-dm-workspace-preview">未指定（使用默认工作区）</div>
+                  <span class="wx-chevron">&rsaquo;</span>
+                </div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-sessions-section">
+                <div class="wx-files-header">
+                  <span class="wx-section-title" id="wx-dm-sessions-title">会话 (0)</span>
+                  <button class="wx-upload-link" id="wx-dm-new-session-btn" type="button">+ 新建</button>
+                </div>
+                <div class="wx-sessions-list" id="wx-dm-sessions-list"></div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-files-section">
+                <div class="wx-files-header">
+                  <span class="wx-section-title" id="wx-dm-files-title">历史文件 (0)</span>
+                </div>
+                <div class="wx-files-list" id="wx-dm-files-list"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <div id="modal-root"></div>
+    </div>
+  `;
+
+  document.getElementById('toggle-left-btn').addEventListener('click', () => {
+    uiState.leftOpen = !uiState.leftOpen;
+    renderLeftPane();
+  });
+
+  document.getElementById('toggle-right-btn').addEventListener('click', () => {
+    uiState.rightOpen = !uiState.rightOpen;
+    renderRightSidebar();
+  });
+
+  const plusBtn = document.getElementById('wx-create-group-btn');
+  const plusMenu = document.getElementById('wx-plus-menu');
+  plusBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    uiState.plusMenuOpen = !uiState.plusMenuOpen;
+    plusMenu.classList.toggle('open', uiState.plusMenuOpen);
+  });
+
+  document.addEventListener('click', (e) => {
+    if (uiState.plusMenuOpen && !e.target.closest('#wx-plus-wrap')) {
+      uiState.plusMenuOpen = false;
+      plusMenu.classList.remove('open');
+    }
+    if (
+      uiState.mentionOpen &&
+      !e.target.closest('#wx-mention-popup') &&
+      !e.target.closest('#composer-input')
+    ) {
+      closeMentionPopup();
+    }
+  });
+
+  document.getElementById('wx-menu-create-group').addEventListener('click', () => {
+    uiState.plusMenuOpen = false;
+    plusMenu.classList.remove('open');
+    uiState.modal = 'create_group';
+    renderModal();
+  });
+
+  document.getElementById('wx-menu-add-friend').addEventListener('click', async () => {
+    uiState.plusMenuOpen = false;
+    plusMenu.classList.remove('open');
+    uiState.modal = 'add_friend';
+    renderModal();
+    await refreshState();
+  });
+
+  document.getElementById('wx-dm-new-session-btn').addEventListener('click', () => {
+    createDmSession();
+  });
+
+  document.getElementById('wx-announcement-box').addEventListener('click', () => {
+    uiState.modal = 'edit_announcement';
+    renderModal();
+  });
+
+  document.getElementById('wx-group-workspace-box').addEventListener('click', () => {
+    uiState.workspaceModalScope = 'group';
+    uiState.modal = 'edit_workspace';
+    renderModal();
+  });
+
+  document.getElementById('wx-dm-workspace-box').addEventListener('click', () => {
+    uiState.workspaceModalScope = 'dm';
+    uiState.modal = 'edit_workspace';
+    renderModal();
+  });
+
+  document.getElementById('wx-open-files-dir-btn').addEventListener('click', () => {
+    revealFile('group', '', true);
+  });
+
+  document.getElementById('wx-upload-btn').addEventListener('click', () => {
+    uiState.modal = 'upload_file';
+    renderModal();
+  });
+
+  const searchInput = document.getElementById('wx-search-input');
+  searchInput.addEventListener('input', () => {
+    uiState.searchQuery = searchInput.value.trim().toLowerCase();
+    renderLeftPane();
+  });
+
+  const input = document.getElementById('composer-input');
+  input.addEventListener('input', () => {
+    syncSendButtonState();
+    updateMentionStateFromInput();
+  });
+  input.addEventListener('click', () => updateMentionStateFromInput());
+  input.addEventListener('keyup', (e) => {
+    if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+      updateMentionStateFromInput();
+    }
+  });
+  input.addEventListener('keydown', (e) => {
+    if (uiState.mentionOpen && uiState.mentionCandidates.length > 0 && !e.isComposing) {
+      const len = uiState.mentionCandidates.length;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        uiState.mentionActiveIdx = (uiState.mentionActiveIdx + 1) % len;
+        renderMentionPopup();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        uiState.mentionActiveIdx = (uiState.mentionActiveIdx - 1 + len) % len;
+        renderMentionPopup();
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault();
+        const chosen = uiState.mentionCandidates[uiState.mentionActiveIdx];
+        if (chosen) selectMentionCandidate(chosen.name);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMentionPopup();
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+
+  document.getElementById('send-btn').addEventListener('click', () => sendMessage());
+}
+
+function renderLeftPane() {
+  const pane = document.getElementById('wx-left-pane');
+  const listEl = document.getElementById('wx-group-list');
+  if (!pane || !listEl) return;
+
+  pane.classList.toggle('hidden', !uiState.leftOpen);
+
+  const q = uiState.searchQuery;
+  const sourceList =
+    Array.isArray(uiState.chatList) && uiState.chatList.length > 0
+      ? uiState.chatList
+      : uiState.groups.map((g) => ({ type: 'group', ...g }));
+
+  const filtered = sourceList.filter((entry) => {
+    if (!q) return true;
+    return (
+      (entry.name || '').toLowerCase().includes(q) ||
+      (entry.lastPreview || '').toLowerCase().includes(q)
+    );
+  });
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="wx-left-empty">没有匹配的会话</div>`;
+    return;
+  }
+
+  listEl.innerHTML = '';
+  for (const entry of filtered) {
+    const isDm = entry.type === 'dm';
+    const isActive = isDm
+      ? uiState.activeChatType === 'dm' && entry.id === uiState.activeDmId
+      : uiState.activeChatType === 'group' && entry.id === uiState.activeGroupId;
+
+    const item = document.createElement('div');
+    item.className = `wx-group-item${isActive ? ' active' : ''}`;
+
+    const unreadHtml =
+      entry.unreadCount > 1
+        ? `<span class="wx-unread-badge">${entry.unreadCount > 99 ? '99+' : entry.unreadCount}</span>`
+        : entry.unreadCount === 1
+          ? `<span class="wx-unread-badge dot"></span>`
+          : '';
+
+    let isTyping = false;
+    let previewText = '';
+    let avatarHtml = '';
+    let canDelete = true;
+    let deleteTitle = '删除';
+
+    if (isDm) {
+      isTyping = Boolean(entry.isPending);
+      previewText = isTyping ? '正在输入…' : entry.lastPreview || '暂无消息';
+      avatarHtml = `<div class="wx-dm-list-avatar" style="background:${escapeHtml(entry.avatarColor || '#2563EB')}">${escapeHtml(entry.avatarText || 'AI')}</div>`;
+      canDelete = true;
+      deleteTitle = '删除好友对话';
+    } else {
+      isTyping = Array.isArray(entry.pendingAgents) && entry.pendingAgents.length > 0;
+      previewText = isTyping
+        ? `${entry.pendingAgents.join('、')} 正在输入…`
+        : entry.lastPreview || '暂无消息';
+      avatarHtml = renderMosaicHtml(entry.avatars);
+      canDelete = uiState.groups.length > 1;
+      deleteTitle = '删除群聊';
+    }
+
+    item.innerHTML = `
+      <div class="wx-mosaic-wrap">
+        ${avatarHtml}
+        ${unreadHtml}
+      </div>
+      <div class="wx-group-meta">
+        <div class="wx-group-row-top">
+          <div class="wx-group-name">${escapeHtml(entry.name)}</div>
+          <div class="wx-group-time">${escapeHtml(formatListTime(entry.updatedAt))}</div>
+        </div>
+        <div class="wx-group-row-bottom">
+          <div class="wx-group-preview${isTyping ? ' typing' : ''}">${escapeHtml(previewText)}</div>
+          ${canDelete ? `<button class="wx-group-del" type="button" title="${deleteTitle}">&times;</button>` : ''}
+        </div>
+      </div>
+    `;
+
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('.wx-group-del')) return;
+      if (isDm) {
+        if (uiState.activeChatType !== 'dm' || entry.id !== uiState.activeDmId) {
+          selectDm(entry.id);
+        } else if (window.innerWidth <= 780) {
+          uiState.leftOpen = false;
+          renderLeftPane();
+        }
+      } else {
+        if (uiState.activeChatType !== 'group' || entry.id !== uiState.activeGroupId) {
+          selectGroup(entry.id);
+        } else if (window.innerWidth <= 780) {
+          uiState.leftOpen = false;
+          renderLeftPane();
+        }
+      }
+    });
+
+    const delBtn = item.querySelector('.wx-group-del');
+    if (delBtn) {
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (isDm) {
+          deleteDm(entry.id);
+        } else {
+          deleteGroup(entry.id);
+        }
+      });
+    }
+
+    listEl.appendChild(item);
+  }
+}
+
+function renderTopbar() {
+  const titleEl = document.getElementById('wx-title');
+  const badgeEl = document.getElementById('wx-topbar-badge');
+  const toggleRightBtn = document.getElementById('toggle-right-btn');
+  const composer = document.getElementById('composer-input');
+  if (!titleEl) return;
+
+  if (uiState.activeChatType === 'dm' && uiState.activeDm) {
+    titleEl.textContent = uiState.activeDm.agentName;
+    const sess = uiState.activeDm.activeSession;
+    if (badgeEl) {
+      if (sess?.mode === 'from_group' && sess.sourceGroupName) {
+        badgeEl.textContent = `来自「${sess.sourceGroupName}」`;
+        badgeEl.style.display = 'inline-block';
+      } else {
+        badgeEl.style.display = 'none';
+      }
+    }
+    if (toggleRightBtn) toggleRightBtn.title = '会话与历史文件';
+    if (composer) composer.placeholder = `发消息给 ${uiState.activeDm.agentName}，Enter 发送`;
+  } else {
+    const totalCount = uiState.activeGroup.members.length + 1;
+    titleEl.textContent = `${uiState.activeGroup.name} (${totalCount})`;
+    if (badgeEl) badgeEl.style.display = 'none';
+    if (toggleRightBtn) toggleRightBtn.title = '群成员与群文件';
+    if (composer) composer.placeholder = '输入消息，输入 @ 可选择群成员，Enter 发送';
+  }
+}
+
+function renderRightSidebar() {
+  const sidebar = document.getElementById('wx-sidebar');
+  const groupWrap = document.getElementById('wx-sidebar-group');
+  const dmWrap = document.getElementById('wx-sidebar-dm');
+  if (!sidebar || !groupWrap || !dmWrap) return;
+
+  sidebar.classList.toggle('hidden', !uiState.rightOpen);
+
+  if (uiState.activeChatType === 'dm' && uiState.activeDm) {
+    groupWrap.style.display = 'none';
+    dmWrap.style.display = 'flex';
+    renderDmRightSidebar();
+    return;
+  }
+
+  groupWrap.style.display = 'flex';
+  dmWrap.style.display = 'none';
+
+  const grid = document.getElementById('wx-member-grid');
+  const filesTitle = document.getElementById('wx-files-title');
+  const filesList = document.getElementById('wx-files-list');
+  if (!grid || !filesTitle || !filesList) return;
+
+  grid.innerHTML = '';
+
+  const meCell = document.createElement('div');
+  meCell.className = 'wx-member-cell';
+  meCell.innerHTML = `
+    <div class="wx-member-avatar-wrap">
+      <div class="wx-grid-avatar" style="background:#07c160">我</div>
+    </div>
+    <div class="wx-grid-name">我</div>
+  `;
+  grid.appendChild(meCell);
+
+  for (const member of uiState.activeGroup.members) {
+    const cell = document.createElement('div');
+    cell.className = 'wx-member-cell';
+    cell.title = member.isAdmin
+      ? `${member.name}（群管理员）· 点击头像私聊，点击名称 @ 提及`
+      : `${member.name} · 点击头像私聊，点击名称 @ 提及`;
+    cell.innerHTML = `
+      <div class="wx-member-avatar-wrap">
+        <div class="wx-grid-avatar" style="background:${escapeHtml(member.avatarColor)}">${escapeHtml(member.avatarText)}</div>
+        <button class="wx-admin-badge${member.isAdmin ? ' active' : ''}" type="button" title="${member.isAdmin ? '取消群管理员' : '设为群管理员'}">管</button>
+        <button class="wx-remove-badge" type="button" title="移出群聊">&times;</button>
+      </div>
+      <div class="wx-grid-name" title="点击 @${escapeHtml(member.name)}">${escapeHtml(member.name)}</div>
+    `;
+    cell.querySelector('.wx-grid-avatar').addEventListener('click', (e) => {
+      e.stopPropagation();
+      openAgentCard(member.name);
+    });
+    cell.querySelector('.wx-grid-name').addEventListener('click', (e) => {
+      e.stopPropagation();
+      insertMention(member.name);
+    });
+    cell.querySelector('.wx-admin-badge').addEventListener('click', (e) => {
+      e.stopPropagation();
+      setMemberAdmin(member.name, !member.isAdmin);
+    });
+    cell.querySelector('.wx-remove-badge').addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeAgent(member.name);
+    });
+    grid.appendChild(cell);
+  }
+
+  const addCell = document.createElement('div');
+  addCell.className = 'wx-member-cell';
+  addCell.title = '拉 Custom Agent 入群';
+  addCell.innerHTML = `
+    <div class="wx-member-avatar-wrap">
+      <button class="wx-add-tile" type="button" aria-label="添加">+</button>
+    </div>
+    <div class="wx-grid-name">添加</div>
+  `;
+  addCell.addEventListener('click', async () => {
+    uiState.modal = 'invite';
+    renderModal();
+    await refreshState();
+  });
+  grid.appendChild(addCell);
+
+  // Render Announcement preview
+  const annEl = document.getElementById('wx-announcement-preview');
+  if (annEl) {
+    const annText = (uiState.activeGroup.announcement || '').trim();
+    if (annText) {
+      annEl.textContent = annText;
+      annEl.classList.remove('empty');
+    } else {
+      annEl.textContent = '群主未设置（点击编写项目介绍）';
+      annEl.classList.add('empty');
+    }
+  }
+
+  // Render Group Workspace preview
+  const wsEl = document.getElementById('wx-group-workspace-preview');
+  if (wsEl) {
+    const wsDir = (uiState.activeGroup.workspaceDir || '').trim();
+    if (wsDir) {
+      wsEl.textContent = wsDir;
+      wsEl.classList.remove('empty');
+      wsEl.title = wsDir;
+    } else {
+      wsEl.textContent = '未指定（使用默认工作区）';
+      wsEl.classList.add('empty');
+      wsEl.title = uiState.defaultWorkspaceDir || '';
+    }
+  }
+
+  // Render Group Files
+  const files = uiState.activeGroup.files || [];
+  filesTitle.textContent = `群文件 (${files.length})`;
+  filesList.innerHTML = '';
+
+  if (files.length === 0) {
+    filesList.innerHTML = `<div class="wx-files-empty">暂无群文件（你和 AI 均可上传，AI 会看到文件名与概要并按需读取）</div>`;
+    return;
+  }
+
+  const folderSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+
+  for (const f of files) {
+    const badge = getFileBadge(f.name);
+    const item = document.createElement('div');
+    item.className = 'wx-file-item';
+    item.title = `${f.name}\n概要：${f.summary || '无'}`;
+    item.innerHTML = `
+      <div class="wx-file-mini-badge ${badge.cls}">${escapeHtml(badge.label)}</div>
+      <div class="wx-file-item-body">
+        <div class="wx-file-item-name">${escapeHtml(f.name)}</div>
+        <div class="wx-file-item-summary">${escapeHtml(f.summary || '无概要')}</div>
+        <div class="wx-file-item-meta">${escapeHtml(f.uploader)} · ${escapeHtml(formatBytes(f.size))}</div>
+      </div>
+      <div class="wx-file-actions">
+        <button class="wx-file-reveal" type="button" title="在资源管理器中打开">${folderSvg}</button>
+        <button class="wx-file-del" type="button" title="删除群文件">&times;</button>
+      </div>
+    `;
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('.wx-file-actions')) return;
+      openFilePreview(f.id);
+    });
+    item.querySelector('.wx-file-reveal').addEventListener('click', (e) => {
+      e.stopPropagation();
+      revealFile('group', f.id, false);
+    });
+    item.querySelector('.wx-file-del').addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteGroupFile(f.id);
+    });
+    filesList.appendChild(item);
+  }
+}
+
+function renderDmRightSidebar() {
+  const dm = uiState.activeDm;
+  if (!dm) return;
+
+  const profileEl = document.getElementById('wx-dm-profile');
+  const dmWsEl = document.getElementById('wx-dm-workspace-preview');
+  const sessionsTitle = document.getElementById('wx-dm-sessions-title');
+  const sessionsList = document.getElementById('wx-dm-sessions-list');
+  const filesTitle = document.getElementById('wx-dm-files-title');
+  const filesList = document.getElementById('wx-dm-files-list');
+  if (!profileEl || !sessionsTitle || !sessionsList || !filesTitle || !filesList) return;
+
+  profileEl.innerHTML = `
+    <div class="wx-grid-avatar clickable" id="wx-dm-profile-avatar" title="点击查看名片 / 打开角色配置" style="background:${escapeHtml(dm.avatarColor || '#2563EB')};flex-shrink:0;cursor:pointer;">${escapeHtml(dm.avatarText || 'AI')}</div>
+    <div class="wx-dm-profile-info">
+      <div class="wx-dm-profile-name">
+        <span>${escapeHtml(dm.agentName)}</span>
+        <span class="agent-source-tag">${escapeHtml(dm.source || 'global')}</span>
+      </div>
+      <div class="wx-dm-profile-desc">${escapeHtml(dm.description || 'Custom Agent 好友')}</div>
+    </div>
+  `;
+  const dmProfAv = document.getElementById('wx-dm-profile-avatar');
+  if (dmProfAv) {
+    dmProfAv.addEventListener('click', () => openAgentCard(dm.agentName));
+  }
+
+  if (dmWsEl) {
+    const wsDir = (dm.activeSession?.workspaceDir || '').trim();
+    if (wsDir) {
+      dmWsEl.textContent = wsDir;
+      dmWsEl.classList.remove('empty');
+      dmWsEl.title = wsDir;
+    } else {
+      dmWsEl.textContent = '未指定（使用默认工作区）';
+      dmWsEl.classList.add('empty');
+      dmWsEl.title = uiState.defaultWorkspaceDir || '';
+    }
+  }
+
+  // Render Sessions
+  const sessions = dm.sessions || [];
+  sessionsTitle.textContent = `会话 (${sessions.length})`;
+  sessionsList.innerHTML = '';
+
+  for (const s of sessions) {
+    const isActive = s.id === dm.activeSessionId;
+    const item = document.createElement('div');
+    item.className = `wx-session-item${isActive ? ' active' : ''}`;
+    item.title = s.title || '新对话';
+    const metaRight = s.isPending
+      ? `<span class="typing">正在输入…</span>`
+      : `<span>${s.messageCount || 0} 条消息</span>`;
+    item.innerHTML = `
+      <div class="wx-session-top">
+        <div class="wx-session-title">${escapeHtml(s.title || '新对话')}</div>
+        ${s.mode === 'from_group' ? '<span class="wx-session-tag">群上下文</span>' : ''}
+      </div>
+      <div class="wx-session-meta">
+        <span>${escapeHtml(formatListTime(s.updatedAt))}</span>
+        <span>·</span>
+        ${metaRight}
+      </div>
+      <button class="wx-session-del" type="button" title="删除会话">&times;</button>
+    `;
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('.wx-session-del')) return;
+      if (s.id !== dm.activeSessionId) {
+        selectDmSession(s.id);
+      }
+    });
+    item.querySelector('.wx-session-del').addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteDmSession(s.id);
+    });
+    sessionsList.appendChild(item);
+  }
+
+  // Render Session Created Files
+  const files = dm.activeSession?.files || [];
+  filesTitle.textContent = `历史文件 (${files.length})`;
+  filesList.innerHTML = '';
+
+  if (files.length === 0) {
+    filesList.innerHTML = `<div class="wx-files-empty">当前会话中 Agent 尚未创建文件</div>`;
+    return;
+  }
+
+  const folderSvg = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+
+  for (const f of files) {
+    const badge = getFileBadge(f.name);
+    const item = document.createElement('div');
+    item.className = 'wx-file-item';
+    item.title = `${f.name}\n路径：${f.path || ''}\n概要：${f.summary || '无'}`;
+    item.innerHTML = `
+      <div class="wx-file-mini-badge ${badge.cls}">${escapeHtml(badge.label)}</div>
+      <div class="wx-file-item-body">
+        <div class="wx-file-item-name">${escapeHtml(f.name)}</div>
+        <div class="wx-file-item-summary">${escapeHtml(f.summary || '无概要')}</div>
+        <div class="wx-file-item-meta">${escapeHtml(formatBytes(f.size))} · ${escapeHtml(formatListTime(f.updatedAt))}</div>
+      </div>
+      <div class="wx-file-actions">
+        <button class="wx-file-reveal" type="button" title="在资源管理器中打开">${folderSvg}</button>
+      </div>
+    `;
+    item.addEventListener('click', (e) => {
+      if (e.target.closest('.wx-file-actions')) return;
+      openDmFilePreview(f.id);
+    });
+    item.querySelector('.wx-file-reveal').addEventListener('click', (e) => {
+      e.stopPropagation();
+      revealFile('dm', f.id, false);
+    });
+    filesList.appendChild(item);
+  }
+}
+
+function getImageCacheKey(isDm, fileId) {
+  if (isDm) {
+    return `dm:${uiState.activeDmId}:${uiState.activeDm?.activeSessionId || ''}:${fileId}`;
+  }
+  return `group:${uiState.activeGroupId}:${fileId}`;
+}
+
+async function ensureChatImageLoaded(isDm, fileId) {
+  const cacheKey = getImageCacheKey(isDm, fileId);
+  if (imageDataCache.has(cacheKey)) return;
+  imageDataCache.set(cacheKey, 'loading');
+
+  try {
+    const res = isDm
+      ? await app.callServerTool({
+          name: 'gc_dm_read_file',
+          arguments: {
+            dmId: uiState.activeDmId,
+            sessionId: uiState.activeDm?.activeSessionId || '',
+            fileId,
+          },
+        })
+      : await app.callServerTool({
+          name: 'gc_read_file',
+          arguments: { groupId: uiState.activeGroupId, fileId },
+        });
+
+    const dataUrl = res?.structuredContent?.file?.imageDataUrl;
+    if (dataUrl) {
+      imageDataCache.set(cacheKey, dataUrl);
+    } else {
+      imageDataCache.set(cacheKey, 'error');
+    }
+  } catch {
+    imageDataCache.set(cacheKey, 'error');
+  }
+
+  // Update matching image slots in place without full re-render flicker
+  const listEl = document.getElementById('message-list');
+  if (!listEl) return;
+  const cached = imageDataCache.get(cacheKey);
+  listEl.querySelectorAll(`.wx-chat-image-btn[data-cache-key="${CSS.escape(cacheKey)}"]`).forEach((btn) => {
+    const imgName = btn.getAttribute('data-file-name') || '图片';
+    if (cached && cached.startsWith('data:')) {
+      btn.innerHTML = `<img class="wx-chat-image" src="${cached}" alt="${escapeHtml(imgName)}" />`;
+    } else {
+      btn.innerHTML = `<div class="wx-chat-image-placeholder">图片加载失败<br/>${escapeHtml(imgName)}</div>`;
+    }
+  });
+}
+
+function renderImagesHtml(images, isDm) {
+  if (!Array.isArray(images) || images.length === 0) return '';
+  return images
+    .map((img) => {
+      const cacheKey = getImageCacheKey(isDm, img.id);
+      const cached = imageDataCache.get(cacheKey);
+      let innerHtml = '';
+      if (cached && cached.startsWith('data:')) {
+        innerHtml = `<img class="wx-chat-image" src="${cached}" alt="${escapeHtml(img.name || '图片')}" />`;
+      } else if (cached === 'error') {
+        innerHtml = `<div class="wx-chat-image-placeholder">图片加载失败<br/>${escapeHtml(img.name || '')}</div>`;
+      } else {
+        innerHtml = `<div class="wx-chat-image-placeholder">加载图片中…</div>`;
+      }
+      return `
+        <button
+          class="wx-chat-image-btn"
+          type="button"
+          data-file-id="${escapeHtml(img.id)}"
+          data-file-name="${escapeHtml(img.name || '图片')}"
+          data-cache-key="${escapeHtml(cacheKey)}"
+          title="${escapeHtml(img.summary || img.name || '点击查看大图')}"
+        >${innerHtml}</button>
+      `;
+    })
+    .join('');
+}
+
+function renderAttachmentsHtml(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return '';
+  return attachments
+    .map((a) => {
+      const badge = getFileBadge(a.name);
+      return `
+        <button class="wx-file-card" type="button" data-file-id="${escapeHtml(a.id)}">
+          <div class="wx-file-card-info">
+            <div class="wx-file-card-name">${escapeHtml(a.name)}</div>
+            <div class="wx-file-card-summary">${escapeHtml(a.summary || '点击查看详情')}</div>
+            <div class="wx-file-card-size">${escapeHtml(formatBytes(a.size))}</div>
+          </div>
+          <div class="wx-file-badge ${badge.cls}">${escapeHtml(badge.label)}</div>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+function renderMessages() {
+  const listEl = document.getElementById('message-list');
+  if (!listEl) return;
+
+  const wasAtBottom =
+    listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 60;
+
+  const isDm = uiState.activeChatType === 'dm' && Boolean(uiState.activeDm);
+  const msgs = isDm
+    ? uiState.activeDm.activeSession?.messages || []
+    : uiState.activeGroup.messages || [];
+
+  if (msgs.length === 0) {
+    if (isDm) {
+      listEl.innerHTML = `
+        <div class="wx-empty">
+          已与 <strong>${escapeHtml(uiState.activeDm.agentName)}</strong> 开启私聊（无群聊规范限制）。<br/>
+          直接在下方输入消息即可对话，可在右侧切换或新建会话。
+        </div>
+      `;
+    } else {
+      listEl.innerHTML = `
+        <div class="wx-empty">
+          点击右侧成员栏里的「+ 添加」拉 Custom Agent 入群，<br/>
+          然后在下方输入消息即可开始群聊。
+        </div>
+      `;
+    }
+    return;
+  }
+
+  const chunks = [];
+  let lastShownTs = 0;
+
+  for (const m of msgs) {
+    if (m.timestamp && m.timestamp - lastShownTs > 5 * 60 * 1000) {
+      chunks.push(`<div class="wx-time-divider">${escapeHtml(formatChatTime(m.timestamp))}</div>`);
+      lastShownTs = m.timestamp;
+    }
+
+    if (m.role === 'system') {
+      chunks.push(`<div class="wx-system-notice">${escapeHtml(m.text)}</div>`);
+      continue;
+    }
+
+    const imgHtml = renderImagesHtml(m.images, isDm);
+    const attachHtml = renderAttachmentsHtml(m.attachments);
+
+    if (m.role === 'user') {
+      const showBubble = Boolean(
+        m.text && ((!attachHtml && !imgHtml) || !m.text.startsWith('上传了群文件：')),
+      );
+      chunks.push(`
+        <div class="wx-msg-row user">
+          <div class="wx-avatar user-avatar">我</div>
+          <div class="wx-msg-content">
+            ${showBubble ? `<div class="wx-bubble">${formatMessageHtml(m.text)}</div>` : ''}
+            ${imgHtml}
+            ${attachHtml}
+          </div>
+        </div>
+      `);
+      continue;
+    }
+
+    const errClass = m.error ? ' error' : '';
+    const hasText = Boolean(m.text && m.text.trim());
+    if (isDm) {
+      chunks.push(`
+        <div class="wx-msg-row agent">
+          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(uiState.activeDm.agentName)}" title="点击查看名片 / 打开角色配置" style="background:${escapeHtml(m.avatarColor || uiState.activeDm.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || uiState.activeDm.avatarText || 'AI')}</div>
+          <div class="wx-msg-content">
+            ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            ${imgHtml}
+            ${attachHtml}
+          </div>
+        </div>
+      `);
+    } else {
+      const adminTag = m.senderIsAdmin ? `<span class="wx-admin-tag">管理员</span>` : '';
+      chunks.push(`
+        <div class="wx-msg-row agent">
+          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="点击查看名片 / 进入私聊（带入本群记录与公告）" style="background:${escapeHtml(m.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || 'AI')}</div>
+          <div class="wx-msg-content">
+            <div class="wx-sender-name"><span>${escapeHtml(m.sender)}</span>${adminTag}</div>
+            ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            ${imgHtml}
+            ${attachHtml}
+          </div>
+        </div>
+      `);
+    }
+  }
+
+  listEl.innerHTML = chunks.join('');
+
+  listEl.querySelectorAll('.wx-chat-image-btn').forEach((btn) => {
+    const fid = btn.getAttribute('data-file-id');
+    if (fid) {
+      ensureChatImageLoaded(isDm, fid);
+      btn.addEventListener('click', () => {
+        if (isDm) {
+          openDmFilePreview(fid);
+        } else {
+          openFilePreview(fid);
+        }
+      });
+    }
+  });
+
+  listEl.querySelectorAll('.wx-file-card').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fid = btn.getAttribute('data-file-id');
+      if (!fid) return;
+      if (isDm) {
+        openDmFilePreview(fid);
+      } else {
+        openFilePreview(fid);
+      }
+    });
+  });
+
+  listEl.querySelectorAll('.wx-avatar.clickable').forEach((av) => {
+    av.addEventListener('click', () => {
+      const agentName = av.getAttribute('data-agent-name');
+      if (agentName) openAgentCard(agentName);
+    });
+  });
+
+  if (wasAtBottom) {
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+}
+
+function renderTypingBar() {
+  const bar = document.getElementById('typing-bar');
+  if (!bar) return;
+  if (uiState.activeChatType === 'dm' && uiState.activeDm) {
+    bar.textContent = uiState.activeDm.activeSession?.isPending
+      ? `${uiState.activeDm.agentName} 正在输入…`
+      : '';
+    return;
+  }
+  const pending = uiState.activeGroup.pendingAgents;
+  if (pending.length > 0) {
+    bar.textContent = `${pending.join('、')} 正在输入…`;
+  } else {
+    bar.textContent = '';
+  }
+}
+
+function renderModal() {
+  const modalRoot = document.getElementById('modal-root');
+  if (!modalRoot) return;
+  if (!uiState.modal) {
+    modalRoot.innerHTML = '';
+    return;
+  }
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  const close = () => {
+    uiState.modal = null;
+    uiState.editingFileSummary = false;
+    renderModal();
+  };
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+
+  const card = document.createElement('div');
+  card.className = `modal-card${uiState.modal === 'preview_file' || uiState.modal === 'edit_announcement' ? ' wide' : ''}`;
+
+  if (uiState.modal === 'edit_announcement') {
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">群公告</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-hint">用于向群内所有 AI 介绍本项目背景、目录结构与核心约束（加载方式类似项目级 AGENTS.md，修改后立即对后续对话生效）。</div>
+        <textarea id="announcement-textarea" class="modal-textarea" placeholder="在此输入项目介绍、技术栈、约定规范等（支持 Markdown）…"></textarea>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="cancel-ann-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="save-ann-btn" type="button">保存</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-ann-btn').addEventListener('click', close);
+    const textarea = card.querySelector('#announcement-textarea');
+    textarea.value = uiState.activeGroup.announcement || '';
+    const saveBtn = card.querySelector('#save-ann-btn');
+    const doSave = async () => {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '保存中…';
+      try {
+        await saveAnnouncement(textarea.value);
+      } catch {
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存';
+      }
+    };
+    saveBtn.addEventListener('click', doSave);
+    textarea.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        doSave();
+      }
+    });
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    setTimeout(() => textarea.focus(), 0);
+    return;
+  }
+
+  if (uiState.modal === 'edit_workspace') {
+    const isDmScope = uiState.workspaceModalScope === 'dm';
+    const currentWs = isDmScope
+      ? uiState.activeDm?.activeSession?.workspaceDir || ''
+      : uiState.activeGroup.workspaceDir || '';
+    const title = isDmScope ? '设置当前私聊会话工作区' : '设置群聊工作区';
+    const hint = isDmScope
+      ? `指定后，当前私聊会话中的 Agent 将在该目录下读写文件与执行命令；留空则使用默认工作区（${uiState.defaultWorkspaceDir || '当前工作区'}）。`
+      : `指定后，本群所有 Agent 均在该目录下工作；从本群头像进入的私聊也会自动继承此工作区。留空则使用默认工作区（${uiState.defaultWorkspaceDir || '当前工作区'}）。`;
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">${title}</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-hint">${escapeHtml(hint)}</div>
+        <div class="modal-input-row">
+          <input id="workspace-dir-input" class="modal-input" type="text" placeholder="输入本地文件夹路径，或点击右侧选择…" />
+          <button class="modal-browse-btn" id="workspace-browse-btn" type="button">选择文件夹</button>
+        </div>
+        <div class="modal-error" id="workspace-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="clear-ws-btn" type="button">恢复默认</button>
+        <button class="modal-btn" id="cancel-ws-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="save-ws-btn" type="button">保存</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-ws-btn').addEventListener('click', close);
+    const wsInput = card.querySelector('#workspace-dir-input');
+    const browseBtn = card.querySelector('#workspace-browse-btn');
+    const errEl = card.querySelector('#workspace-error');
+    const saveBtn = card.querySelector('#save-ws-btn');
+    const clearBtn = card.querySelector('#clear-ws-btn');
+    wsInput.value = currentWs;
+
+    browseBtn.addEventListener('click', async () => {
+      browseBtn.disabled = true;
+      browseBtn.textContent = '选择中…';
+      errEl.textContent = '';
+      try {
+        const picked = await pickFolder(wsInput.value.trim() || uiState.defaultWorkspaceDir);
+        if (!picked.canceled && picked.path) {
+          wsInput.value = picked.path;
+        } else if (picked.error) {
+          errEl.textContent = picked.error;
+        }
+      } catch (err) {
+        errEl.textContent = err?.message || '打开文件夹选择器失败';
+      } finally {
+        browseBtn.disabled = false;
+        browseBtn.textContent = '选择文件夹';
+      }
+    });
+
+    const doSave = async (val) => {
+      errEl.textContent = '';
+      saveBtn.disabled = true;
+      saveBtn.textContent = '保存中…';
+      try {
+        await saveWorkspace(uiState.workspaceModalScope, val);
+      } catch (err) {
+        errEl.textContent = err?.message || '保存失败';
+        saveBtn.disabled = false;
+        saveBtn.textContent = '保存';
+      }
+    };
+
+    saveBtn.addEventListener('click', () => doSave(wsInput.value.trim()));
+    clearBtn.addEventListener('click', () => doSave(''));
+    wsInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        doSave(wsInput.value.trim());
+      }
+    });
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    setTimeout(() => wsInput.focus(), 0);
+    return;
+  }
+
+  if (uiState.modal === 'create_group') {
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">新建群聊</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-label">群聊名称</div>
+        <input id="new-group-name-input" class="modal-input" type="text" placeholder="输入群聊名称（留空则自动命名）" />
+        <div class="modal-label">工作区目录（选填，留空使用默认工作区）</div>
+        <div class="modal-input-row">
+          <input id="new-group-ws-input" class="modal-input" type="text" placeholder="例如：D:\\projects\\my-app" />
+          <button class="modal-browse-btn" id="new-group-ws-browse" type="button">选择</button>
+        </div>
+        <div class="modal-error" id="create-group-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="cancel-create-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="confirm-create-btn" type="button">创建</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-create-btn').addEventListener('click', close);
+    const nameInput = card.querySelector('#new-group-name-input');
+    const wsInput = card.querySelector('#new-group-ws-input');
+    const browseBtn = card.querySelector('#new-group-ws-browse');
+    const errEl = card.querySelector('#create-group-error');
+    const confirmBtn = card.querySelector('#confirm-create-btn');
+
+    browseBtn.addEventListener('click', async () => {
+      browseBtn.disabled = true;
+      browseBtn.textContent = '…';
+      try {
+        const picked = await pickFolder(wsInput.value.trim() || uiState.defaultWorkspaceDir);
+        if (!picked.canceled && picked.path) {
+          wsInput.value = picked.path;
+        }
+      } finally {
+        browseBtn.disabled = false;
+        browseBtn.textContent = '选择';
+      }
+    });
+
+    const submit = async () => {
+      errEl.textContent = '';
+      confirmBtn.disabled = true;
+      try {
+        await createGroup(nameInput.value.trim(), wsInput.value.trim());
+      } catch (err) {
+        errEl.textContent = err?.message || '创建失败';
+        confirmBtn.disabled = false;
+      }
+    };
+    confirmBtn.addEventListener('click', submit);
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submit();
+      }
+    });
+    wsInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submit();
+      }
+    });
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    setTimeout(() => nameInput.focus(), 0);
+    return;
+  }
+
+  if (uiState.modal === 'upload_file') {
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">上传群文件</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-label">选择文件（最大 5 MB）</div>
+        <input id="upload-file-input" class="modal-input" type="file" />
+        <div class="modal-label">文件概要（选填，AI 会先看到概要再按需读取）</div>
+        <input id="upload-summary-input" class="modal-input" type="text" placeholder="例如：本次作业题目与评分细则（留空自动提取）" />
+        <div class="modal-error" id="upload-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="cancel-upload-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="confirm-upload-btn" type="button" disabled>上传</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-upload-btn').addEventListener('click', close);
+
+    const fileInput = card.querySelector('#upload-file-input');
+    const summaryInput = card.querySelector('#upload-summary-input');
+    const errEl = card.querySelector('#upload-error');
+    const confirmBtn = card.querySelector('#confirm-upload-btn');
+
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      errEl.textContent = '';
+      if (!file) {
+        confirmBtn.disabled = true;
+        return;
+      }
+      if (file.size > MAX_UPLOAD_BYTES) {
+        errEl.textContent = `文件过大（${formatBytes(file.size)}），上限为 5 MB。`;
+        confirmBtn.disabled = true;
+        return;
+      }
+      confirmBtn.disabled = false;
+    });
+
+    confirmBtn.addEventListener('click', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = '上传中…';
+      try {
+        await uploadGroupFile(file, summaryInput.value.trim());
+      } catch (err) {
+        errEl.textContent = err?.message || '上传失败';
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = '上传';
+      }
+    });
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
+
+  if (uiState.modal === 'preview_file') {
+    const f = uiState.previewFile;
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">${escapeHtml(f ? f.name : '文件预览')}</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body" id="preview-body"></div>
+      ${
+        f && !uiState.previewLoading && !uiState.previewError
+          ? `<div class="modal-footer">
+              <button class="modal-btn" id="preview-reveal-btn" type="button">在资源管理器中打开</button>
+              <button class="modal-btn primary" id="preview-close-btn" type="button">关闭</button>
+            </div>`
+          : ''
+      }
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    const closeBtn = card.querySelector('#preview-close-btn');
+    if (closeBtn) closeBtn.addEventListener('click', close);
+    const revealBtn = card.querySelector('#preview-reveal-btn');
+    if (revealBtn) {
+      revealBtn.addEventListener('click', () => {
+        revealFile(uiState.previewFileScope, uiState.previewFileId || f.id, false);
+      });
+    }
+    const body = card.querySelector('#preview-body');
+
+    if (uiState.previewLoading) {
+      body.innerHTML = `<div class="modal-empty">加载中…</div>`;
+    } else if (uiState.previewError) {
+      body.innerHTML = `<div class="modal-empty">${escapeHtml(uiState.previewError)}</div>`;
+    } else if (f) {
+      const summaryBlockHtml = uiState.editingFileSummary
+        ? `
+          <div class="preview-summary-editor">
+            <div><strong>编辑概要：</strong></div>
+            <textarea id="preview-summary-input" class="preview-summary-textarea" placeholder="输入简短的文件概要（AI 会先看到此概要再按需读取文件内容）…"></textarea>
+            <div class="modal-error" id="preview-summary-error"></div>
+            <div class="preview-summary-actions">
+              <button class="preview-mini-btn" id="cancel-summary-btn" type="button">取消</button>
+              <button class="preview-mini-btn primary" id="save-summary-btn" type="button">保存</button>
+            </div>
+          </div>
+        `
+        : `
+          <div class="preview-summary-row">
+            <div class="preview-summary-text"><strong>概要：</strong>${escapeHtml(f.summary || '无')}</div>
+            <button class="preview-edit-link" id="edit-summary-btn" type="button">编辑</button>
+          </div>
+        `;
+      const metaHtml = `
+        <div class="preview-meta">
+          ${summaryBlockHtml}
+          <div><strong>来源：</strong>${escapeHtml(f.uploader || 'AI')} · ${escapeHtml(formatBytes(f.size))}</div>
+          ${f.path ? `<div class="preview-path"><strong>路径：</strong>${escapeHtml(f.path)}</div>` : ''}
+        </div>
+      `;
+      if (f.kind === 'text') {
+        body.innerHTML = `${metaHtml}<div class="preview-markdown">${formatMessageHtml(f.text || '')}</div>`;
+      } else if (f.kind === 'image' && f.imageDataUrl) {
+        body.innerHTML = `${metaHtml}<img class="preview-img" src="${f.imageDataUrl}" alt="${escapeHtml(f.name)}" />`;
+      } else {
+        body.innerHTML = `${metaHtml}<div class="modal-empty">暂不支持直接预览此二进制格式。<br/>本地路径：<code>${escapeHtml(f.path || '')}</code></div>`;
+      }
+
+      if (uiState.editingFileSummary) {
+        const summaryTextarea = body.querySelector('#preview-summary-input');
+        const saveBtn = body.querySelector('#save-summary-btn');
+        const cancelBtn = body.querySelector('#cancel-summary-btn');
+        const errEl = body.querySelector('#preview-summary-error');
+        summaryTextarea.value = f.summary || '';
+
+        cancelBtn.addEventListener('click', () => {
+          uiState.editingFileSummary = false;
+          renderModal();
+        });
+        const doSave = async () => {
+          errEl.textContent = '';
+          saveBtn.disabled = true;
+          saveBtn.textContent = '保存中…';
+          try {
+            await saveFileSummary(
+              uiState.previewFileScope,
+              uiState.previewFileId || f.id,
+              summaryTextarea.value.trim(),
+            );
+          } catch (err) {
+            errEl.textContent = err?.message || '保存失败';
+            saveBtn.disabled = false;
+            saveBtn.textContent = '保存';
+          }
+        };
+        saveBtn.addEventListener('click', doSave);
+        summaryTextarea.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            uiState.editingFileSummary = false;
+            renderModal();
+          } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            doSave();
+          }
+        });
+        setTimeout(() => {
+          summaryTextarea.focus();
+          summaryTextarea.setSelectionRange(summaryTextarea.value.length, summaryTextarea.value.length);
+        }, 0);
+      } else {
+        const editBtn = body.querySelector('#edit-summary-btn');
+        if (editBtn) {
+          editBtn.addEventListener('click', () => {
+            uiState.editingFileSummary = true;
+            renderModal();
+          });
+        }
+      }
+    }
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
+
+  if (uiState.modal === 'agent_card') {
+    const agentName = uiState.cardAgentName;
+    const isDmView = uiState.activeChatType === 'dm';
+    const availMatch = uiState.availableAgents.find((a) => a.name === agentName);
+    const groupMatch = uiState.activeGroup.members.find((m) => m.name === agentName);
+    const dmMatch =
+      uiState.activeDm && uiState.activeDm.agentName === agentName ? uiState.activeDm : null;
+    const member = groupMatch ||
+      availMatch ||
+      (dmMatch
+        ? {
+            name: dmMatch.agentName,
+            description: dmMatch.description,
+            avatarText: dmMatch.avatarText,
+            avatarColor: dmMatch.avatarColor,
+            source: dmMatch.source,
+            filePath: dmMatch.filePath,
+            isAdmin: false,
+          }
+        : {
+            name: agentName,
+            description: '',
+            avatarText: agentName.slice(0, 2).toUpperCase(),
+            avatarColor: '#2563EB',
+            source: 'global',
+            filePath: '',
+            isAdmin: false,
+          });
+    const agentFilePath = member.filePath || availMatch?.filePath || dmMatch?.filePath || '';
+    const isAdmin = Boolean(!isDmView && member.isAdmin);
+    const gearSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>`;
+
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">成员名片</span>
+        <div class="modal-header-actions">
+          ${
+            agentFilePath
+              ? `<button class="modal-gear-btn" id="card-settings-btn" type="button" title="打开角色配置文件：${escapeHtml(agentFilePath)}">${gearSvg}</button>`
+              : ''
+          }
+          <button class="modal-close" type="button">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="wx-card-profile">
+          <div class="wx-card-avatar" style="background:${escapeHtml(member.avatarColor || '#2563EB')}">${escapeHtml(member.avatarText || 'AI')}</div>
+          <div class="wx-card-meta">
+            <div class="wx-card-name">
+              <span>${escapeHtml(member.name)}</span>
+              ${isAdmin ? '<span class="wx-admin-tag">管理员</span>' : ''}
+              <span class="agent-source-tag">${escapeHtml(member.source || 'global')}</span>
+            </div>
+            <div class="wx-card-desc">${escapeHtml(member.description || '无描述')}</div>
+          </div>
+        </div>
+        ${
+          !isDmView
+            ? `<div class="wx-card-note">
+                从当前群聊「${escapeHtml(uiState.activeGroup.name)}」进入私聊时，将自动在上下文灌注本群的历史聊天记录与群公告${uiState.activeGroup.workspaceDir ? '，并自动继承本群工作区' : ''}（不灌注群聊规范）。
+              </div>`
+            : ''
+        }
+        <div class="modal-error" id="card-error"></div>
+      </div>
+      ${
+        !isDmView
+          ? `<div class="modal-footer">
+              <button class="modal-btn" id="card-mention-btn" type="button">@ 提及</button>
+              <button class="modal-btn primary" id="card-dm-btn" type="button">发消息（进入私聊）</button>
+            </div>`
+          : `<div class="modal-footer">
+              <button class="modal-btn primary" id="card-close-btn" type="button">关闭</button>
+            </div>`
+      }
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    const gearBtn = card.querySelector('#card-settings-btn');
+    if (gearBtn) {
+      gearBtn.addEventListener('click', async () => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await openAgentConfigFile(member.name, agentFilePath);
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '打开配置文件失败';
+        }
+      });
+    }
+    const mentionBtn = card.querySelector('#card-mention-btn');
+    if (mentionBtn) {
+      mentionBtn.addEventListener('click', () => {
+        close();
+        insertMention(member.name);
+      });
+    }
+    const dmBtn = card.querySelector('#card-dm-btn');
+    if (dmBtn) {
+      dmBtn.addEventListener('click', async () => {
+        await openDmFromGroup(uiState.activeGroupId, member.name);
+      });
+    }
+    const closeFooterBtn = card.querySelector('#card-close-btn');
+    if (closeFooterBtn) {
+      closeFooterBtn.addEventListener('click', close);
+    }
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
+
+  if (uiState.modal === 'add_friend') {
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">添加好友（私聊）</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body" id="modal-friend-list"></div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    const body = card.querySelector('#modal-friend-list');
+    if (uiState.availableAgents.length === 0) {
+      body.innerHTML = `
+        <div class="modal-empty">
+          暂未发现 Custom Agent。<br/>
+          请先在以下目录创建角色 <code>.md</code> 文件：
+          <br/><code>${escapeHtml(uiState.agentsDir || '~/.gemini/config/agents')}</code>
+        </div>
+      `;
+    } else {
+      const hint = document.createElement('div');
+      hint.className = 'modal-hint';
+      hint.textContent = '直接添加好友开启的私聊为独立对话，不会灌注群聊规范提示词。';
+      body.appendChild(hint);
+
+      for (const agent of uiState.availableAgents) {
+        const row = document.createElement('div');
+        row.className = 'agent-option';
+        row.innerHTML = `
+          <div class="wx-avatar" style="background:${escapeHtml(agent.avatarColor)}">${escapeHtml(agent.avatarText)}</div>
+          <div class="agent-option-info">
+            <div class="agent-option-name">
+              <span>${escapeHtml(agent.name)}</span>
+              <span class="agent-source-tag">${escapeHtml(agent.source)}</span>
+            </div>
+            <div class="agent-option-desc">${escapeHtml(agent.description || '无描述')}</div>
+          </div>
+          <div class="agent-action-group">
+            <button class="agent-action-btn ${agent.isFriend ? 'admin-on' : 'add'}" type="button">
+              ${agent.isFriend ? '发消息' : '添加好友'}
+            </button>
+          </div>
+        `;
+        row.querySelector('.agent-action-btn').addEventListener('click', async () => {
+          await addFriend(agent.name);
+        });
+        body.appendChild(row);
+      }
+    }
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
+
+  // Default: invite modal
+  card.innerHTML = `
+    <div class="modal-header">
+      <span class="modal-title">拉 Custom Agent 入群</span>
+      <button class="modal-close" type="button">&times;</button>
+    </div>
+    <div class="modal-body" id="modal-agent-list"></div>
+  `;
+  card.querySelector('.modal-close').addEventListener('click', close);
+
+  const body = card.querySelector('#modal-agent-list');
+  if (uiState.availableAgents.length === 0) {
+    body.innerHTML = `
+      <div class="modal-empty">
+        暂未发现 Custom Agent。<br/>
+        请先在以下目录创建角色 <code>.md</code> 文件：
+        <br/><code>${escapeHtml(uiState.agentsDir || '~/.gemini/config/agents')}</code>
+      </div>
+    `;
+  } else {
+    for (const agent of uiState.availableAgents) {
+      const memberObj = uiState.activeGroup.members.find((m) => m.name === agent.name);
+      const isAdmin = Boolean(memberObj?.isAdmin);
+      const row = document.createElement('div');
+      row.className = 'agent-option';
+      row.innerHTML = `
+        <div class="wx-avatar" style="background:${escapeHtml(agent.avatarColor)}">${escapeHtml(agent.avatarText)}</div>
+        <div class="agent-option-info">
+          <div class="agent-option-name">
+            <span>${escapeHtml(agent.name)}</span>
+            ${isAdmin ? '<span class="wx-admin-tag">管理员</span>' : ''}
+            <span class="agent-source-tag">${escapeHtml(agent.source)}</span>
+          </div>
+          <div class="agent-option-desc">${escapeHtml(agent.description || '无描述')}</div>
+        </div>
+        <div class="agent-action-group">
+          ${
+            agent.inGroup
+              ? `<button class="agent-action-btn ${isAdmin ? 'admin-on' : 'admin-off'}" data-role="toggle-admin" type="button">${isAdmin ? '取消管理' : '设管理员'}</button>`
+              : ''
+          }
+          <button class="agent-action-btn ${agent.inGroup ? 'added' : 'add'}" data-role="toggle-member" type="button">
+            ${agent.inGroup ? '移出' : '拉入'}
+          </button>
+        </div>
+      `;
+      const adminBtn = row.querySelector('[data-role="toggle-admin"]');
+      if (adminBtn) {
+        adminBtn.addEventListener('click', async () => {
+          await setMemberAdmin(agent.name, !isAdmin);
+        });
+      }
+      row.querySelector('[data-role="toggle-member"]').addEventListener('click', async () => {
+        if (agent.inGroup) {
+          await removeAgent(agent.name);
+        } else {
+          await inviteAgent(agent.name);
+        }
+      });
+      body.appendChild(row);
+    }
+  }
+
+  backdrop.appendChild(card);
+  modalRoot.innerHTML = '';
+  modalRoot.appendChild(backdrop);
+}
+
+function render() {
+  mountShell();
+  renderLeftPane();
+  renderTopbar();
+  renderRightSidebar();
+  renderMessages();
+  renderTypingBar();
+  const isEditingInModal =
+    (uiState.modal === 'preview_file' && uiState.editingFileSummary) ||
+    uiState.modal === 'edit_announcement' ||
+    uiState.modal === 'edit_workspace' ||
+    uiState.modal === 'create_group' ||
+    uiState.modal === 'upload_file';
+  const modalRoot = document.getElementById('modal-root');
+  if (!isEditingInModal || !modalRoot || modalRoot.childElementCount === 0) {
+    renderModal();
+  }
+  syncSendButtonState();
+}
+
+// Register handlers BEFORE connect() per MCP Apps spec
+app.ontoolinput = () => {
+  render();
+};
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    updateState(result.structuredContent);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  applyThemeContext(ctx);
+};
+
+async function init() {
+  render();
+  await app.connect();
+  applyThemeContext(app.getHostContext());
+  await refreshState();
+}
+
+init();
