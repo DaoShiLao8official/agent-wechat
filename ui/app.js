@@ -234,6 +234,7 @@ function updateState(next) {
   const nextMsgCount = getCurrentMessages().length;
   if (nextViewKey !== prevViewKey) {
     closeMentionPopup();
+    closeAvatarContextMenu();
   }
   if (nextViewKey !== prevViewKey || nextMsgCount > prevMsgCount) {
     scrollToBottom();
@@ -895,6 +896,35 @@ function renderMentionPopup() {
   }
 }
 
+function closeAvatarContextMenu() {
+  const menu = document.getElementById('wx-avatar-context-menu');
+  if (!menu) return;
+  menu.classList.remove('open');
+  menu.innerHTML = '';
+}
+
+function openAvatarContextMenu(agentName, clientX, clientY) {
+  const menu = document.getElementById('wx-avatar-context-menu');
+  if (!menu || !agentName || uiState.activeChatType !== 'group') return;
+
+  menu.innerHTML = `<button class="wx-context-menu-item" type="button">@ ${escapeHtml(agentName)}</button>`;
+  menu.querySelector('.wx-context-menu-item').addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeAvatarContextMenu();
+    insertMention(agentName);
+  });
+
+  menu.style.left = '0px';
+  menu.style.top = '0px';
+  menu.classList.add('open');
+
+  const rect = menu.getBoundingClientRect();
+  const maxX = Math.max(8, window.innerWidth - rect.width - 8);
+  const maxY = Math.max(8, window.innerHeight - rect.height - 8);
+  menu.style.left = `${Math.min(clientX, maxX)}px`;
+  menu.style.top = `${Math.min(clientY, maxY)}px`;
+}
+
 function insertMention(agentName) {
   const input = document.getElementById('composer-input');
   if (!input) return;
@@ -1064,6 +1094,7 @@ function mountShell() {
       </div>
 
       <div id="modal-root"></div>
+      <div class="wx-context-menu" id="wx-avatar-context-menu"></div>
     </div>
   `;
 
@@ -1097,6 +1128,19 @@ function mountShell() {
     ) {
       closeMentionPopup();
     }
+    if (!e.target.closest('#wx-avatar-context-menu')) {
+      closeAvatarContextMenu();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeAvatarContextMenu();
+    }
+  });
+
+  document.getElementById('message-list').addEventListener('scroll', () => {
+    closeAvatarContextMenu();
   });
 
   document.getElementById('wx-menu-create-group').addEventListener('click', () => {
@@ -1382,8 +1426,8 @@ function renderRightSidebar() {
     const cell = document.createElement('div');
     cell.className = 'wx-member-cell';
     cell.title = member.isAdmin
-      ? `${member.name}（群管理员）· 点击头像私聊，点击名称 @ 提及`
-      : `${member.name} · 点击头像私聊，点击名称 @ 提及`;
+      ? `${member.name}（群管理员）· 左键查看名片，右键 @ 提及`
+      : `${member.name} · 左键查看名片，右键 @ 提及`;
     cell.innerHTML = `
       <div class="wx-member-avatar-wrap">
         <div class="wx-grid-avatar" style="background:${escapeHtml(member.avatarColor)}">${escapeHtml(member.avatarText)}</div>
@@ -1392,9 +1436,16 @@ function renderRightSidebar() {
       </div>
       <div class="wx-grid-name" title="点击 @${escapeHtml(member.name)}">${escapeHtml(member.name)}</div>
     `;
-    cell.querySelector('.wx-grid-avatar').addEventListener('click', (e) => {
+    const gridAvatar = cell.querySelector('.wx-grid-avatar');
+    gridAvatar.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeAvatarContextMenu();
       openAgentCard(member.name);
+    });
+    gridAvatar.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openAvatarContextMenu(member.name, e.clientX, e.clientY);
     });
     cell.querySelector('.wx-grid-name').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1798,7 +1849,7 @@ function renderMessages() {
       const adminTag = m.senderIsAdmin ? `<span class="wx-admin-tag">管理员</span>` : '';
       chunks.push(`
         <div class="wx-msg-row agent">
-          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="点击查看名片 / 进入私聊（带入本群记录与公告）" style="background:${escapeHtml(m.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || 'AI')}</div>
+          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="左键查看名片，右键 @ 提及" style="background:${escapeHtml(m.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || 'AI')}</div>
           <div class="wx-msg-content">
             <div class="wx-sender-name"><span>${escapeHtml(m.sender)}</span>${adminTag}</div>
             ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
@@ -1841,8 +1892,16 @@ function renderMessages() {
   listEl.querySelectorAll('.wx-avatar.clickable').forEach((av) => {
     av.addEventListener('click', () => {
       const agentName = av.getAttribute('data-agent-name');
+      closeAvatarContextMenu();
       if (agentName) openAgentCard(agentName);
     });
+    if (!isDm) {
+      av.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        const agentName = av.getAttribute('data-agent-name');
+        if (agentName) openAvatarContextMenu(agentName, e.clientX, e.clientY);
+      });
+    }
   });
 
   if (wasAtBottom) {
@@ -2345,7 +2404,6 @@ function renderModal() {
       ${
         !isDmView
           ? `<div class="modal-footer">
-              <button class="modal-btn" id="card-mention-btn" type="button">@ 提及</button>
               <button class="modal-btn primary" id="card-dm-btn" type="button">发消息（进入私聊）</button>
             </div>`
           : `<div class="modal-footer">
@@ -2364,13 +2422,6 @@ function renderModal() {
         } catch (err) {
           if (errEl) errEl.textContent = err?.message || '打开配置文件失败';
         }
-      });
-    }
-    const mentionBtn = card.querySelector('#card-mention-btn');
-    if (mentionBtn) {
-      mentionBtn.addEventListener('click', () => {
-        close();
-        insertMention(member.name);
       });
     }
     const dmBtn = card.querySelector('#card-dm-btn');
