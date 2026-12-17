@@ -22,6 +22,10 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_DISPATCH_DEPTH = 4;
 const ADMIN_PROMPT_VERSION = 2;
 const GROUP_FORMAT_VERSION = 2;
+const EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedModels = null;
+let cachedModelsAt = 0;
 
 const AVATAR_COLORS = [
   '#2563EB',
@@ -513,7 +517,10 @@ function makeNewDmSession({
   title = '新对话',
   mode = 'standalone',
   sourceGroup = null,
+  sourceMember = null,
   workspaceDir = '',
+  model = '',
+  effort = '',
 } = {}) {
   const now = Date.now();
   const session = {
@@ -522,6 +529,8 @@ function makeNewDmSession({
     mode: mode === 'from_group' ? 'from_group' : 'standalone',
     workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
     seenWorkspaceDir: '',
+    model: typeof model === 'string' ? model.trim() : '',
+    effort: typeof effort === 'string' ? effort.trim() : '',
     sourceGroupId: null,
     sourceGroupName: '',
     sourceGroupMsgCount: 0,
@@ -540,6 +549,10 @@ function makeNewDmSession({
     session.sourceGroupId = sourceGroup.id;
     session.sourceGroupName = sourceGroup.name || '群聊';
     session.workspaceDir = (sourceGroup.workspaceDir || '').trim();
+    if (sourceMember) {
+      session.model = (sourceMember.model || '').trim();
+      session.effort = (sourceMember.effort || '').trim();
+    }
     session.sourceGroupMsgCount = (sourceGroup.messages || []).length;
     session.sourceGroupAnnVer = Number(sourceGroup.announcementVersion) || 0;
     session.seededAnnouncement = (sourceGroup.announcement || '').trim();
@@ -584,6 +597,8 @@ function normalizeDmSession(s) {
     mode: s?.mode === 'from_group' ? 'from_group' : 'standalone',
     workspaceDir: typeof s?.workspaceDir === 'string' ? s.workspaceDir : '',
     seenWorkspaceDir: typeof s?.seenWorkspaceDir === 'string' ? s.seenWorkspaceDir : '',
+    model: typeof s?.model === 'string' ? s.model : '',
+    effort: typeof s?.effort === 'string' ? s.effort : '',
     sourceGroupId: s?.sourceGroupId || null,
     sourceGroupName: typeof s?.sourceGroupName === 'string' ? s.sourceGroupName : '',
     sourceGroupMsgCount: Number(s?.sourceGroupMsgCount) || 0,
@@ -1001,6 +1016,85 @@ function execAgy(agyBin, args, options = {}) {
   });
 }
 
+function parseAgyModelsList(stdout) {
+  const families = new Map();
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('\t')) continue;
+    const parts = line.split('\t');
+    const id = (parts[0] || '').trim();
+    const label = (parts[1] || id).trim();
+    if (!id || id.startsWith('Fetching')) continue;
+
+    const idMatch = id.match(/^(.+)-(none|low|medium|high|xhigh|max)$/i);
+    const labelMatch = label.match(/^(.+?)\s*\((None|Low|Medium|High|XHigh|Max)\)$/i);
+
+    if (idMatch && labelMatch) {
+      const baseId = idMatch[1];
+      const effort = idMatch[2].toLowerCase();
+      const baseLabel = labelMatch[1].trim();
+      let fam = families.get(baseId);
+      if (!fam) {
+        fam = { id: baseId, label: baseLabel, efforts: [], variants: {} };
+        families.set(baseId, fam);
+      }
+      if (!fam.efforts.includes(effort)) {
+        fam.efforts.push(effort);
+      }
+      fam.variants[effort] = id;
+    } else {
+      if (!families.has(id)) {
+        families.set(id, { id, label, efforts: [], variants: {} });
+      }
+    }
+  }
+
+  for (const fam of families.values()) {
+    fam.efforts.sort((a, b) => EFFORT_LEVELS.indexOf(a) - EFFORT_LEVELS.indexOf(b));
+  }
+  return Array.from(families.values());
+}
+
+async function fetchAvailableModels(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && Array.isArray(cachedModels) && now - cachedModelsAt < MODEL_CACHE_TTL_MS) {
+    return cachedModels;
+  }
+  const res = await execAgy(resolveAgyBinary(), ['models']);
+  if (res.code === 0 && res.stdout) {
+    const parsed = parseAgyModelsList(res.stdout);
+    if (parsed.length > 0) {
+      cachedModels = parsed;
+      cachedModelsAt = now;
+      return parsed;
+    }
+  }
+  return Array.isArray(cachedModels) ? cachedModels : [];
+}
+
+function resolveModelAndEffortArgs(modelId, effort) {
+  const cleanModel = String(modelId || '').trim();
+  const cleanEffort = String(effort || '').trim().toLowerCase();
+  const args = [];
+  let effectiveModel = cleanModel;
+
+  if (cleanModel && Array.isArray(cachedModels)) {
+    const fam = cachedModels.find((f) => f.id === cleanModel);
+    if (fam && cleanEffort && fam.variants && fam.variants[cleanEffort]) {
+      effectiveModel = fam.variants[cleanEffort];
+    }
+  }
+
+  if (effectiveModel) {
+    args.push('--model', effectiveModel);
+  }
+  if (cleanEffort && EFFORT_LEVELS.includes(cleanEffort)) {
+    args.push('--effort', cleanEffort);
+  }
+  return args;
+}
+
 function parseAgyJsonOutput(stdout) {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
@@ -1286,6 +1380,9 @@ async function runAgentReply(
   const availableMap = new Map(scanCustomAgents().map((a) => [a.name, a]));
   const agentDef = availableMap.get(memberName);
 
+  if (member.model && !cachedModels) {
+    await fetchAvailableModels(false).catch(() => {});
+  }
   const tryRun = async (useNativeAgentFlag) => {
     const prompt = buildIncrementalPrompt(
       group,
@@ -1305,6 +1402,7 @@ async function runAgentReply(
     if (member.conversationId) {
       args.push('--conversation', member.conversationId);
     }
+    args.push(...resolveModelAndEffortArgs(member.model, member.effort));
     return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
   };
 
@@ -1969,6 +2067,9 @@ async function runDmReply(dmId, sessionId, userText) {
     }
   }
 
+  if (session.model && !cachedModels) {
+    await fetchAvailableModels(false).catch(() => {});
+  }
   const tryRun = async (useNativeAgentFlag) => {
     const prompt = buildDmPrompt(dm, session, userText, !useNativeAgentFlag, agentDef);
     const args = ['-p', prompt, '--output-format', 'stream-json'];
@@ -1981,6 +2082,7 @@ async function runDmReply(dmId, sessionId, userText) {
     if (session.conversationId) {
       args.push('--conversation', session.conversationId);
     }
+    args.push(...resolveModelAndEffortArgs(session.model, session.effort));
     return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
   };
 
@@ -2376,6 +2478,8 @@ function getPublicState() {
         title: s.title || '新对话',
         mode: s.mode || 'standalone',
         workspaceDir: s.workspaceDir || '',
+        model: s.model || '',
+        effort: s.effort || '',
         sourceGroupName: s.sourceGroupName || '',
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
@@ -2399,6 +2503,8 @@ function getPublicState() {
         title: activeSession.title || '新对话',
         mode: activeSession.mode || 'standalone',
         workspaceDir: activeSession.workspaceDir || '',
+        model: activeSession.model || '',
+        effort: activeSession.effort || '',
         sourceGroupId: activeSession.sourceGroupId || null,
         sourceGroupName: activeSession.sourceGroupName || '',
         hasSeededAnnouncement: Boolean(
@@ -2443,6 +2549,8 @@ function getPublicState() {
         source: m.source,
         filePath: scannedMap.get(m.name)?.filePath || '',
         isAdmin: Boolean(m.isAdmin),
+        model: m.model || '',
+        effort: m.effort || '',
       })),
       messages: activeGroup.messages.slice(-200),
       files: validFiles.map((f) => ({
@@ -2914,6 +3022,37 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'gc_list_models',
+      title: 'List available models and reasoning effort levels',
+      description: 'Internal app tool to fetch available models from local agy CLI.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          forceRefresh: { type: 'boolean' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_set_agent_model',
+      title: 'Set model and reasoning effort for an agent in a group or DM session',
+      description: 'Internal app tool to configure per-agent model and reasoning effort.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          agentName: { type: 'string' },
+          model: { type: 'string' },
+          effort: { type: 'string' },
+        },
+        required: ['scope'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ],
 }));
 
@@ -3339,7 +3478,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     let targetSession = null;
 
     if (!dm) {
-      dm = makeNewDm(agentDef, { mode: 'from_group', sourceGroup: group });
+      dm = makeNewDm(agentDef, {
+        mode: 'from_group',
+        sourceGroup: group,
+        sourceMember: memberFallback || null,
+      });
       state.dms.unshift(dm);
       targetSession = dm.sessions[0];
     } else {
@@ -3364,6 +3507,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // Refresh empty from_group session with latest group snapshot
         existingFromGroup.sourceGroupName = group.name || '群聊';
         existingFromGroup.workspaceDir = (group.workspaceDir || '').trim();
+        if (memberFallback) {
+          existingFromGroup.model = (memberFallback.model || '').trim();
+          existingFromGroup.effort = (memberFallback.effort || '').trim();
+        }
         existingFromGroup.sourceGroupMsgCount = currentMsgCount;
         existingFromGroup.sourceGroupAnnVer = currentAnnVer;
         existingFromGroup.seededAnnouncement = (group.announcement || '').trim();
@@ -3381,7 +3528,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // Group hasn't changed since this session was opened -> reuse it
         targetSession = existingFromGroup;
       } else {
-        targetSession = makeNewDmSession({ mode: 'from_group', sourceGroup: group });
+        targetSession = makeNewDmSession({
+          mode: 'from_group',
+          sourceGroup: group,
+          sourceMember: memberFallback || null,
+        });
         dm.sessions.unshift(targetSession);
       }
       dm.activeSessionId = targetSession.id;
@@ -3775,6 +3926,65 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     return {
       content: [{ type: 'text', text: `Updated summary for ${record.name}` }],
       structuredContent: { ...getPublicState(), updatedSummary: nextSummary },
+    };
+  }
+
+  if (name === 'gc_list_models') {
+    const models = await fetchAvailableModels(Boolean(args.forceRefresh));
+    return {
+      content: [{ type: 'text', text: `Loaded ${models.length} models` }],
+      structuredContent: {
+        models,
+        defaultEfforts: EFFORT_LEVELS,
+      },
+    };
+  }
+
+  if (name === 'gc_set_agent_model') {
+    const scope = String(args.scope || 'group');
+    const nextModel = String(args.model || '').trim();
+    const rawEffort = String(args.effort || '').trim().toLowerCase();
+    const nextEffort = EFFORT_LEVELS.includes(rawEffort) ? rawEffort : '';
+
+    if (nextModel && !cachedModels) {
+      await fetchAvailableModels(false).catch(() => {});
+    }
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      session.model = nextModel;
+      session.effort = nextEffort;
+      saveState();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Updated DM session model=${nextModel || 'default'}, effort=${nextEffort || 'default'}`,
+          },
+        ],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const agentName = String(args.agentName || '').trim();
+    const member = group.members.find((m) => m.name === agentName);
+    if (!member) {
+      throw new Error(`Member "${agentName}" is not in this group.`);
+    }
+    member.model = nextModel;
+    member.effort = nextEffort;
+    saveState();
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Updated ${member.name} model=${nextModel || 'default'}, effort=${nextEffort || 'default'}`,
+        },
+      ],
+      structuredContent: getPublicState(),
     };
   }
 

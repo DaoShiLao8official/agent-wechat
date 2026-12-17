@@ -30,6 +30,11 @@ const uiState = {
   activeDm: null,
   hasAnyPending: false,
   availableAgents: [],
+  availableModels: [],
+  defaultEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  modelsLoaded: false,
+  modelsLoading: false,
+  cardSavedMsg: '',
   agentsDir: '',
   defaultWorkspaceDir: '',
   searchQuery: '',
@@ -740,10 +745,77 @@ async function openAgentConfigFile(agentName, filePath) {
   });
 }
 
+const EFFORT_LABELS = {
+  '': '默认（跟随模型）',
+  none: 'None（关闭思考）',
+  low: 'Low（低）',
+  medium: 'Medium（中）',
+  high: 'High（高）',
+  xhigh: 'XHigh（极高）',
+  max: 'Max（最高）',
+};
+
+async function ensureModelsLoaded(forceRefresh = false) {
+  if (!forceRefresh && (uiState.modelsLoaded || uiState.modelsLoading)) return;
+  uiState.modelsLoading = true;
+  if (uiState.modal === 'agent_card') renderModal();
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_list_models',
+      arguments: { forceRefresh },
+    });
+    if (Array.isArray(res?.structuredContent?.models)) {
+      uiState.availableModels = res.structuredContent.models;
+      uiState.modelsLoaded = true;
+    }
+    if (Array.isArray(res?.structuredContent?.defaultEfforts)) {
+      uiState.defaultEfforts = res.structuredContent.defaultEfforts;
+    }
+  } catch {
+    // ignore transient model list fetch errors
+  } finally {
+    uiState.modelsLoading = false;
+    if (uiState.modal === 'agent_card') renderModal();
+  }
+}
+
+async function saveAgentModelConfig(scope, agentName, model, effort) {
+  const args =
+    scope === 'dm'
+      ? {
+          scope: 'dm',
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          model: model || '',
+          effort: effort || '',
+        }
+      : {
+          scope: 'group',
+          groupId: uiState.activeGroupId,
+          agentName,
+          model: model || '',
+          effort: effort || '',
+        };
+  const res = await app.callServerTool({
+    name: 'gc_set_agent_model',
+    arguments: args,
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '保存模型设置失败');
+  }
+  uiState.cardSavedMsg = '已保存，下条回复生效';
+  if (res?.structuredContent) {
+    updateState(res.structuredContent);
+  }
+  renderModal();
+}
+
 function openAgentCard(agentName) {
   uiState.cardAgentName = agentName;
+  uiState.cardSavedMsg = '';
   uiState.modal = 'agent_card';
   renderModal();
+  ensureModelsLoaded(false);
 }
 
 function isImageFileName(fileName) {
@@ -2583,6 +2655,64 @@ function renderModal() {
           });
     const agentFilePath = member.filePath || availMatch?.filePath || dmMatch?.filePath || '';
     const isAdmin = Boolean(!isDmView && member.isAdmin);
+    const canConfigureModel = isDmView ? Boolean(uiState.activeDm?.activeSession) : Boolean(groupMatch);
+    const currentModel = isDmView
+      ? uiState.activeDm?.activeSession?.model || ''
+      : groupMatch?.model || '';
+    const currentEffort = isDmView
+      ? uiState.activeDm?.activeSession?.effort || ''
+      : groupMatch?.effort || '';
+
+    const selectedFamily = uiState.availableModels.find((m) => m.id === currentModel);
+    const effortChoices =
+      selectedFamily && Array.isArray(selectedFamily.efforts) && selectedFamily.efforts.length > 0
+        ? selectedFamily.efforts
+        : uiState.defaultEfforts;
+
+    const modelOptionsHtml = [
+      `<option value=""${currentModel === '' ? ' selected' : ''}>默认（跟随 agy 配置）</option>`,
+      ...uiState.availableModels.map(
+        (m) =>
+          `<option value="${escapeHtml(m.id)}"${currentModel === m.id ? ' selected' : ''}>${escapeHtml(m.label)}</option>`,
+      ),
+      ...(currentModel && !selectedFamily
+        ? [`<option value="${escapeHtml(currentModel)}" selected>${escapeHtml(currentModel)}</option>`]
+        : []),
+    ].join('');
+
+    const effortOptionsHtml = [
+      `<option value=""${currentEffort === '' ? ' selected' : ''}>${EFFORT_LABELS['']}</option>`,
+      ...effortChoices.map(
+        (ef) =>
+          `<option value="${escapeHtml(ef)}"${currentEffort === ef ? ' selected' : ''}>${escapeHtml(EFFORT_LABELS[ef] || ef)}</option>`,
+      ),
+      ...(currentEffort && !effortChoices.includes(currentEffort)
+        ? [
+            `<option value="${escapeHtml(currentEffort)}" selected>${escapeHtml(EFFORT_LABELS[currentEffort] || currentEffort)}</option>`,
+          ]
+        : []),
+    ].join('');
+
+    const modelConfigHtml = canConfigureModel
+      ? `
+        <div class="wx-card-config">
+          <div class="wx-card-config-row">
+            <label class="wx-card-config-label" for="card-model-select">模型</label>
+            <select id="card-model-select" class="wx-card-select"${uiState.modelsLoading && !uiState.modelsLoaded ? ' disabled' : ''}>
+              ${uiState.modelsLoading && !uiState.modelsLoaded ? '<option>加载模型列表中…</option>' : modelOptionsHtml}
+            </select>
+          </div>
+          <div class="wx-card-config-row">
+            <label class="wx-card-config-label" for="card-effort-select">思考强度</label>
+            <select id="card-effort-select" class="wx-card-select">
+              ${effortOptionsHtml}
+            </select>
+          </div>
+          ${uiState.cardSavedMsg ? `<div class="wx-card-config-status">${escapeHtml(uiState.cardSavedMsg)}</div>` : ''}
+        </div>
+      `
+      : '';
+
     const gearSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>`;
 
     card.innerHTML = `
@@ -2609,6 +2739,7 @@ function renderModal() {
             <div class="wx-card-desc">${escapeHtml(member.description || '无描述')}</div>
           </div>
         </div>
+        ${modelConfigHtml}
         ${
           !isDmView
             ? `<div class="wx-card-note">
@@ -2629,6 +2760,29 @@ function renderModal() {
       }
     `;
     card.querySelector('.modal-close').addEventListener('click', close);
+    const modelSel = card.querySelector('#card-model-select');
+    const effortSel = card.querySelector('#card-effort-select');
+    if (modelSel && effortSel) {
+      const onConfigChange = async (changedModel) => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        const nextModel = modelSel.value;
+        let nextEffort = effortSel.value;
+        if (changedModel && nextModel) {
+          const fam = uiState.availableModels.find((m) => m.id === nextModel);
+          if (fam && fam.efforts.length > 0 && nextEffort && !fam.efforts.includes(nextEffort)) {
+            nextEffort = '';
+          }
+        }
+        try {
+          await saveAgentModelConfig(isDmView ? 'dm' : 'group', member.name, nextModel, nextEffort);
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '保存失败';
+        }
+      };
+      modelSel.addEventListener('change', () => onConfigChange(true));
+      effortSel.addEventListener('change', () => onConfigChange(false));
+    }
     const gearBtn = card.querySelector('#card-settings-btn');
     if (gearBtn) {
       gearBtn.addEventListener('click', async () => {
@@ -2789,6 +2943,7 @@ function render() {
   renderTypingBar();
   const isEditingInModal =
     (uiState.modal === 'preview_file' && uiState.editingFileSummary) ||
+    uiState.modal === 'agent_card' ||
     uiState.modal === 'edit_announcement' ||
     uiState.modal === 'edit_workspace' ||
     uiState.modal === 'create_group' ||
