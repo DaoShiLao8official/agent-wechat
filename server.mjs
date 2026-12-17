@@ -1879,6 +1879,22 @@ function upsertDmSessionFile(session, { filePath, uploader, toolName = 'write_fi
   }
 }
 
+function saveUploadedDmFile(dmId, session, { name, buffer, summary, uploader = '我' }) {
+  const dir = getDmSessionFilesDir(dmId, session.id);
+  const safeName = sanitizeFileName(name, '.bin');
+  const fullPath = path.join(dir, safeName);
+  fs.writeFileSync(fullPath, buffer);
+  const rec = upsertDmSessionFile(session, {
+    filePath: fullPath,
+    uploader,
+    toolName: 'user_upload',
+  });
+  if (rec && summary && String(summary).trim()) {
+    rec.summary = String(summary).trim();
+  }
+  return rec;
+}
+
 function buildDmPrompt(dm, session, userText, includeFallbackSystemPrompt, agentDef) {
   // Standalone DM & all subsequent turns: NEVER inject any group chat rules!
   if (session.conversationId) {
@@ -2043,13 +2059,16 @@ async function runDmReply(dmId, sessionId, userText) {
       }
     }
 
-    // 4. Any local file:/// links mentioned in response created during this turn
+    // 4. Any local file:/// links mentioned in response created/modified AFTER turn started
     for (const fp of extractFileLinksFromResponse(parsed.response)) {
       try {
         const resolved = path.resolve(fp);
         if (fs.existsSync(resolved)) {
           const st = fs.statSync(resolved);
-          if (st.isFile() && st.mtimeMs >= turnStartMs - 2000) {
+          const prevMtime = beforeMtimes.get(resolved);
+          const modifiedDuringTurn =
+            prevMtime !== undefined ? st.mtimeMs !== prevMtime : st.mtimeMs >= turnStartMs;
+          if (st.isFile() && modifiedDuringTurn) {
             recordTurnFile(resolved, 'link');
           }
         }
@@ -2276,10 +2295,18 @@ function summarizeDm(d) {
   let preview = '';
   if (lastMsg) {
     const hasImages = Array.isArray(lastMsg.images) && lastMsg.images.length > 0;
+    const hasAttachments = Array.isArray(lastMsg.attachments) && lastMsg.attachments.length > 0;
     if (lastMsg.role === 'system') {
       preview = lastMsg.text;
     } else if (lastMsg.role === 'user') {
-      preview = `我: ${lastMsg.text}`;
+      const body =
+        lastMsg.text ||
+        (hasImages
+          ? '[图片]'
+          : hasAttachments
+            ? `[文件] ${lastMsg.attachments[0].name}`
+            : '');
+      preview = `我: ${body}`;
     } else {
       preview = hasImages && !lastMsg.text ? '[图片]' : lastMsg.text;
     }
@@ -2581,14 +2608,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'gc_send_message',
       title: 'Send message to group chat',
-      description: 'Internal app tool to post a user message and trigger replies from group agents.',
+      description: 'Internal app tool to post a user message (with optional uploaded images/files) and trigger replies from group agents.',
       inputSchema: {
         type: 'object',
         properties: {
           text: { type: 'string' },
           groupId: { type: 'string' },
+          files: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                fileName: { type: 'string' },
+                contentBase64: { type: 'string' },
+                summary: { type: 'string' },
+              },
+              required: ['fileName', 'contentBase64'],
+            },
+          },
         },
-        required: ['text'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -2759,15 +2797,27 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'gc_dm_send_message',
       title: 'Send message in a direct-message session',
-      description: 'Internal app tool to send a user message in a direct-message session and trigger the agent reply.',
+      description: 'Internal app tool to send a user message (with optional uploaded images/files) in a direct-message session and trigger the agent reply.',
       inputSchema: {
         type: 'object',
         properties: {
           dmId: { type: 'string' },
           sessionId: { type: 'string' },
           text: { type: 'string' },
+          files: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                fileName: { type: 'string' },
+                contentBase64: { type: 'string' },
+                summary: { type: 'string' },
+              },
+              required: ['fileName', 'contentBase64'],
+            },
+          },
         },
-        required: ['dmId', 'text'],
+        required: ['dmId'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -3154,11 +3204,42 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (name === 'gc_send_message') {
     const group = getGroup(args.groupId);
     const text = String(args.text || '').trim();
-    if (!text) {
+    const rawFiles = Array.isArray(args.files) ? args.files : [];
+    if (!text && rawFiles.length === 0) {
       return {
         content: [{ type: 'text', text: 'Empty message' }],
         structuredContent: getPublicState(),
       };
+    }
+
+    const uploadedImages = [];
+    const uploadedAttachments = [];
+    for (const item of rawFiles) {
+      const fileName = String(item?.fileName || '').trim();
+      const base64 = String(item?.contentBase64 || '');
+      if (!fileName || !base64) continue;
+      const buffer = Buffer.from(base64, 'base64');
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        throw new Error(`文件 "${fileName}" 大小超过 5 MB 限制。`);
+      }
+      const record = upsertGroupFile(group, {
+        name: fileName,
+        buffer,
+        summary: String(item?.summary || '').trim(),
+        uploader: '我',
+      });
+      const metaItem = {
+        id: record.id,
+        name: record.name,
+        summary: record.summary,
+        size: record.size,
+        uploader: record.uploader,
+      };
+      if (isImageFile(record.name)) {
+        uploadedImages.push(metaItem);
+      } else {
+        uploadedAttachments.push(metaItem);
+      }
     }
 
     const now = Date.now();
@@ -3167,6 +3248,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       role: 'user',
       sender: '我',
       text,
+      images: uploadedImages,
+      attachments: uploadedAttachments,
       timestamp: now,
     });
     group.updatedAt = now;
@@ -3425,11 +3508,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (!dm) throw new Error('Direct chat not found.');
     const session = getDmSession(dm, args.sessionId);
     const text = String(args.text || '').trim();
-    if (!text) {
+    const rawFiles = Array.isArray(args.files) ? args.files : [];
+    if (!text && rawFiles.length === 0) {
       return {
         content: [{ type: 'text', text: 'Empty message' }],
         structuredContent: getPublicState(),
       };
+    }
+
+    const uploadedImages = [];
+    const uploadedAttachments = [];
+    const savedFileRecords = [];
+    for (const item of rawFiles) {
+      const fileName = String(item?.fileName || '').trim();
+      const base64 = String(item?.contentBase64 || '');
+      if (!fileName || !base64) continue;
+      const buffer = Buffer.from(base64, 'base64');
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        throw new Error(`文件 "${fileName}" 大小超过 5 MB 限制。`);
+      }
+      const rec = saveUploadedDmFile(dm.id, session, {
+        name: fileName,
+        buffer,
+        summary: String(item?.summary || '').trim(),
+        uploader: '我',
+      });
+      if (!rec) continue;
+      savedFileRecords.push(rec);
+      const metaItem = {
+        id: rec.id,
+        name: rec.name,
+        summary: rec.summary,
+        size: rec.size,
+        uploader: rec.uploader,
+      };
+      if (isImageFile(rec.name)) {
+        uploadedImages.push(metaItem);
+      } else {
+        uploadedAttachments.push(metaItem);
+      }
     }
 
     const now = Date.now();
@@ -3438,10 +3555,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       role: 'user',
       sender: '我',
       text,
+      images: uploadedImages,
+      attachments: uploadedAttachments,
       timestamp: now,
     });
     if (session.mode === 'standalone' && session.title === '新对话') {
-      const cleanTitle = text.replace(/\s+/g, ' ').trim();
+      const titleSource =
+        text ||
+        (uploadedImages.length > 0
+          ? `[图片] ${uploadedImages[0].name}`
+          : uploadedAttachments.length > 0
+            ? `[文件] ${uploadedAttachments[0].name}`
+            : '新对话');
+      const cleanTitle = titleSource.replace(/\s+/g, ' ').trim();
       session.title = cleanTitle.length > 20 ? cleanTitle.slice(0, 19) + '…' : cleanTitle;
     }
     session.updatedAt = now;
@@ -3449,9 +3575,24 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     dm.unreadCount = 0;
     saveState();
 
+    // Compose factual prompt text including paths of any files/images sent by user
+    const fileNotes = savedFileRecords.map((rec) =>
+      isImageFile(rec.name)
+        ? `[用户发送了图片: ${rec.name}（本地路径：${rec.path}），可使用读文件工具查看]`
+        : `[用户发送了文件: ${rec.name}（本地路径：${rec.path}），可使用读文件工具读取]`,
+    );
+    const promptForAgent =
+      fileNotes.length > 0
+        ? text
+          ? `${text}\n\n${fileNotes.join('\n')}`
+          : fileNotes.join('\n')
+        : text;
+
     const key = `${dm.id}::${session.id}`;
     pendingDmSessions.add(key);
-    enqueueForDmSession(dm.id, session.id, () => runDmReply(dm.id, session.id, text));
+    enqueueForDmSession(dm.id, session.id, () =>
+      runDmReply(dm.id, session.id, promptForAgent),
+    );
 
     return {
       content: [{ type: 'text', text: `Sent DM to ${dm.agentName}` }],

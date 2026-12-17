@@ -52,6 +52,8 @@ const uiState = {
   previewError: '',
   uploading: false,
   sending: false,
+  pendingAttachments: [], // [{ id, fileName, size, isImage, previewDataUrl, contentBase64 }]
+  composerError: '',
 };
 
 let pollTimer = null;
@@ -235,6 +237,10 @@ function updateState(next) {
   if (nextViewKey !== prevViewKey) {
     closeMentionPopup();
     closeAvatarContextMenu();
+    uiState.pendingAttachments = [];
+    renderComposerAttachments();
+    setComposerError('');
+    syncSendButtonState();
   }
   if (nextViewKey !== prevViewKey || nextMsgCount > prevMsgCount) {
     scrollToBottom();
@@ -740,16 +746,145 @@ function openAgentCard(agentName) {
   renderModal();
 }
 
+function isImageFileName(fileName) {
+  const ext = (String(fileName || '').split('.').pop() || '').toLowerCase();
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'].includes(ext);
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`读取文件 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function setComposerError(msg) {
+  uiState.composerError = msg || '';
+  const errEl = document.getElementById('wx-composer-error');
+  if (errEl) errEl.textContent = uiState.composerError;
+}
+
+function renderComposerAttachments() {
+  const tray = document.getElementById('wx-composer-attachments');
+  if (!tray) return;
+  const items = uiState.pendingAttachments || [];
+  tray.classList.toggle('has-items', items.length > 0);
+  tray.innerHTML = '';
+
+  for (const item of items) {
+    if (item.isImage && item.previewDataUrl) {
+      const chip = document.createElement('div');
+      chip.className = 'wx-pending-img-chip';
+      chip.title = `${item.fileName} (${formatBytes(item.size)})`;
+      chip.innerHTML = `
+        <img src="${item.previewDataUrl}" alt="${escapeHtml(item.fileName)}" />
+        <button class="wx-pending-remove" type="button" title="移除">&times;</button>
+      `;
+      chip.querySelector('.wx-pending-remove').addEventListener('click', () => {
+        uiState.pendingAttachments = uiState.pendingAttachments.filter((a) => a.id !== item.id);
+        renderComposerAttachments();
+        syncSendButtonState();
+      });
+      tray.appendChild(chip);
+    } else {
+      const badge = getFileBadge(item.fileName);
+      const chip = document.createElement('div');
+      chip.className = 'wx-pending-file-chip';
+      chip.title = `${item.fileName} (${formatBytes(item.size)})`;
+      chip.innerHTML = `
+        <div class="wx-file-mini-badge ${badge.cls}">${escapeHtml(badge.label)}</div>
+        <div class="wx-pending-file-info">
+          <div class="wx-pending-file-name">${escapeHtml(item.fileName)}</div>
+          <div class="wx-pending-file-size">${escapeHtml(formatBytes(item.size))}</div>
+        </div>
+        <button class="wx-pending-remove" type="button" title="移除">&times;</button>
+      `;
+      chip.querySelector('.wx-pending-remove').addEventListener('click', () => {
+        uiState.pendingAttachments = uiState.pendingAttachments.filter((a) => a.id !== item.id);
+        renderComposerAttachments();
+        syncSendButtonState();
+      });
+      tray.appendChild(chip);
+    }
+  }
+}
+
+async function addFilesToComposer(fileList, { pasted = false } = {}) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+  setComposerError('');
+
+  const MAX_BATCH_FILES = 6;
+  const errors = [];
+
+  for (const file of files) {
+    if (uiState.pendingAttachments.length >= MAX_BATCH_FILES) {
+      errors.push(`单次最多发送 ${MAX_BATCH_FILES} 个文件/图片`);
+      break;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      errors.push(`${file.name || '文件'} 超过 5 MB 上限`);
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const comma = dataUrl.indexOf(',');
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      let fileName = (file.name || '').trim();
+      const mimeImage = String(file.type || '').startsWith('image/');
+      if (!fileName || (pasted && /^image\.\w+$/i.test(fileName))) {
+        const extFromMime = (String(file.type || '').split('/')[1] || 'png')
+          .replace('jpeg', 'jpg')
+          .replace(/[^a-z0-9]/gi, '') || 'png';
+        const d = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${Math.random().toString(36).slice(2, 5)}`;
+        fileName = `image_${stamp}.${extFromMime}`;
+      }
+      const isImg = mimeImage || isImageFileName(fileName);
+      uiState.pendingAttachments.push({
+        id: `pa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        fileName,
+        size: file.size,
+        isImage: isImg,
+        previewDataUrl: isImg ? dataUrl : '',
+        contentBase64: base64,
+      });
+    } catch (err) {
+      errors.push(err?.message || '读取文件失败');
+    }
+  }
+
+  if (errors.length > 0) {
+    setComposerError(errors[0]);
+  }
+  renderComposerAttachments();
+  syncSendButtonState();
+  const input = document.getElementById('composer-input');
+  if (input) input.focus();
+}
+
 async function sendMessage() {
   const input = document.getElementById('composer-input');
   if (!input) return;
   const text = input.value.trim();
-  if (!text || uiState.sending) return;
+  const staged = [...(uiState.pendingAttachments || [])];
+  if ((!text && staged.length === 0) || uiState.sending) return;
 
   uiState.sending = true;
+  setComposerError('');
   closeMentionPopup();
   input.value = '';
+  uiState.pendingAttachments = [];
+  renderComposerAttachments();
   syncSendButtonState();
+
+  const filesPayload = staged.map((item) => ({
+    fileName: item.fileName,
+    contentBase64: item.contentBase64,
+  }));
 
   try {
     let res;
@@ -760,17 +895,33 @@ async function sendMessage() {
           dmId: uiState.activeDmId,
           sessionId: uiState.activeDm?.activeSessionId || '',
           text,
+          files: filesPayload,
         },
       });
     } else {
       res = await app.callServerTool({
         name: 'gc_send_message',
-        arguments: { text, groupId: uiState.activeGroupId },
+        arguments: {
+          text,
+          groupId: uiState.activeGroupId,
+          files: filesPayload,
+        },
       });
+    }
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || '发送失败');
     }
     if (res?.structuredContent) {
       updateState(res.structuredContent);
     }
+  } catch (err) {
+    // Restore unsent draft on error
+    if (text && !input.value) input.value = text;
+    if (staged.length > 0) {
+      uiState.pendingAttachments = [...staged, ...uiState.pendingAttachments];
+      renderComposerAttachments();
+    }
+    setComposerError(err?.message || '发送失败，请重试');
   } finally {
     uiState.sending = false;
     syncSendButtonState();
@@ -940,9 +1091,10 @@ function syncSendButtonState() {
   const input = document.getElementById('composer-input');
   const sendBtn = document.getElementById('send-btn');
   if (!sendBtn || !input) return;
-  const hasText = input.value.trim().length > 0;
-  sendBtn.disabled = uiState.sending || !hasText;
-  sendBtn.classList.toggle('ready', hasText && !uiState.sending);
+  const hasContent =
+    input.value.trim().length > 0 || (uiState.pendingAttachments || []).length > 0;
+  sendBtn.disabled = uiState.sending || !hasContent;
+  sendBtn.classList.toggle('ready', hasContent && !uiState.sending);
 }
 
 function scrollToBottom() {
@@ -1018,8 +1170,26 @@ function mountShell() {
           <section class="wx-chat-col">
             <main class="wx-message-list" id="message-list"></main>
             <div class="wx-typing" id="typing-bar"></div>
-            <footer class="wx-composer">
+            <footer class="wx-composer" id="wx-composer">
               <div class="wx-mention-popup" id="wx-mention-popup"></div>
+              <div class="wx-composer-toolbar">
+                <button class="wx-tool-btn" id="wx-pick-image-btn" type="button" title="发送图片（支持粘贴截图或拖入）">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+                    <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                    <path d="M21 16l-5-5-6 6-3-3-4 4"></path>
+                  </svg>
+                </button>
+                <button class="wx-tool-btn" id="wx-pick-file-btn" type="button" title="发送文件（支持拖入，单文件最大 5 MB）">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                </button>
+                <span class="wx-composer-error" id="wx-composer-error"></span>
+                <input id="wx-composer-image-input" type="file" accept="image/*" multiple style="display:none" />
+                <input id="wx-composer-file-input" type="file" multiple style="display:none" />
+              </div>
+              <div class="wx-composer-attachments" id="wx-composer-attachments"></div>
               <textarea
                 id="composer-input"
                 class="wx-textarea"
@@ -1194,8 +1364,55 @@ function mountShell() {
     renderLeftPane();
   });
 
+  const imgInput = document.getElementById('wx-composer-image-input');
+  const fileInput = document.getElementById('wx-composer-file-input');
+  document.getElementById('wx-pick-image-btn').addEventListener('click', () => {
+    imgInput.value = '';
+    imgInput.click();
+  });
+  document.getElementById('wx-pick-file-btn').addEventListener('click', () => {
+    fileInput.value = '';
+    fileInput.click();
+  });
+  imgInput.addEventListener('change', () => {
+    if (imgInput.files?.length) addFilesToComposer(imgInput.files);
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files?.length) addFilesToComposer(fileInput.files);
+  });
+
+  const composerEl = document.getElementById('wx-composer');
+  composerEl.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    composerEl.classList.add('drag-over');
+  });
+  composerEl.addEventListener('dragleave', (e) => {
+    if (!composerEl.contains(e.relatedTarget)) {
+      composerEl.classList.remove('drag-over');
+    }
+  });
+  composerEl.addEventListener('drop', (e) => {
+    e.preventDefault();
+    composerEl.classList.remove('drag-over');
+    if (e.dataTransfer?.files?.length) {
+      addFilesToComposer(e.dataTransfer.files);
+    }
+  });
+
   const input = document.getElementById('composer-input');
+  input.addEventListener('paste', (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles = items
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      addFilesToComposer(pastedFiles, { pasted: true });
+    }
+  });
   input.addEventListener('input', () => {
+    setComposerError('');
     syncSendButtonState();
     updateMentionStateFromInput();
   });
@@ -1651,7 +1868,7 @@ function renderDmRightSidebar() {
       <div class="wx-file-item-body">
         <div class="wx-file-item-name">${escapeHtml(f.name)}</div>
         <div class="wx-file-item-summary">${escapeHtml(f.summary || '无概要')}</div>
-        <div class="wx-file-item-meta">${escapeHtml(formatBytes(f.size))} · ${escapeHtml(formatListTime(f.updatedAt))}</div>
+        <div class="wx-file-item-meta">${escapeHtml(f.uploader || dm.agentName)} · ${escapeHtml(formatBytes(f.size))}</div>
       </div>
       <div class="wx-file-actions">
         <button class="wx-file-reveal" type="button" title="在资源管理器中打开">${folderSvg}</button>
