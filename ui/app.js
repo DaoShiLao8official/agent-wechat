@@ -33,11 +33,26 @@ const uiState = {
   activeDm: null,
   hasAnyPending: false,
   availableAgents: [],
+  agentAvatars: {},
+  avatarColors: [
+    '#2563EB',
+    '#7C3AED',
+    '#0891B2',
+    '#D97706',
+    '#DC2626',
+    '#059669',
+    '#DB2777',
+    '#4F46E5',
+    '#0D9488',
+    '#EA580C',
+  ],
   availableModels: [],
   defaultEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   modelsLoaded: false,
   modelsLoading: false,
   cardSavedMsg: '',
+  editingAvatar: false,
+  avatarSaving: false,
   agentsDir: '',
   defaultWorkspaceDir: '',
   searchQuery: '',
@@ -356,6 +371,12 @@ function updateState(next) {
       uiState.activeDm?.activeSession?.isPending,
   );
   if (Array.isArray(next.availableAgents)) uiState.availableAgents = next.availableAgents;
+  if (next.agentAvatars && typeof next.agentAvatars === 'object') {
+    uiState.agentAvatars = next.agentAvatars;
+  }
+  if (Array.isArray(next.avatarColors) && next.avatarColors.length > 0) {
+    uiState.avatarColors = next.avatarColors;
+  }
   if (next.agentsDir) uiState.agentsDir = next.agentsDir;
   if (next.defaultWorkspaceDir) uiState.defaultWorkspaceDir = next.defaultWorkspaceDir;
 
@@ -998,9 +1019,102 @@ async function saveAgentModelConfig(scope, agentName, model, effort) {
   renderModal();
 }
 
+function resolveContactAvatar(agentName, fallbackText = 'AI', fallbackColor = '#2563EB') {
+  const custom = agentName ? uiState.agentAvatars?.[agentName] : null;
+  const rawImg = custom?.avatarImageUrl || '';
+  const safeImg = /^data:image\/(png|jpeg|webp|gif|bmp);base64,/i.test(rawImg) ? rawImg : '';
+  return {
+    avatarText: custom?.avatarText || fallbackText || 'AI',
+    avatarColor: custom?.avatarColor || fallbackColor || '#2563EB',
+    avatarImageUrl: safeImg,
+  };
+}
+
+function renderAvatarContent(info) {
+  if (info?.avatarImageUrl) {
+    return `<img class="wx-avatar-img" src="${escapeHtml(info.avatarImageUrl)}" alt="" />`;
+  }
+  return escapeHtml(info?.avatarText || 'AI');
+}
+
+async function cropImageToAvatar(file) {
+  if (!file) throw new Error('未选择图片文件');
+  const mime = String(file.type || '').toLowerCase();
+  const isGif = mime === 'image/gif' || /\.gif$/i.test(file.name || '');
+
+  // Keep animated GIF untouched if compact enough
+  if (isGif && file.size <= 512 * 1024) {
+    const dataUrl = await readFileAsDataUrl(file);
+    const comma = dataUrl.indexOf(',');
+    return {
+      imageBase64: comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl,
+      imageExt: '.gif',
+    };
+  }
+
+  const dataUrl = await readFileAsDataUrl(file);
+  const img = await new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('无法解析该图片文件'));
+    el.src = dataUrl;
+  });
+
+  const size = 160;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('当前环境不支持图片裁剪');
+  }
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+  const side = Math.min(srcW, srcH);
+  const sx = Math.max(0, (srcW - side) / 2);
+  const sy = Math.max(0, (srcH - side) / 2);
+  ctx.clearRect(0, 0, size, size);
+  ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+  let outUrl = canvas.toDataURL('image/webp', 0.86);
+  let ext = '.webp';
+  if (!outUrl.startsWith('data:image/webp')) {
+    outUrl = canvas.toDataURL('image/png');
+    ext = '.png';
+  }
+  const comma = outUrl.indexOf(',');
+  return {
+    imageBase64: comma >= 0 ? outUrl.slice(comma + 1) : outUrl,
+    imageExt: ext,
+  };
+}
+
+async function saveAgentAvatar(agentName, payload = {}) {
+  uiState.avatarSaving = true;
+  if (uiState.modal === 'agent_card') renderModal();
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_set_agent_avatar',
+      arguments: { agentName, ...payload },
+    });
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || '保存头像失败');
+    }
+    uiState.cardSavedMsg = payload.reset ? '已恢复默认头像' : '头像已更新';
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } finally {
+    uiState.avatarSaving = false;
+    if (uiState.modal === 'agent_card') renderModal();
+  }
+}
+
 function openAgentCard(agentName) {
   uiState.cardAgentName = agentName;
   uiState.cardSavedMsg = '';
+  uiState.editingAvatar = false;
+  uiState.avatarSaving = false;
   uiState.modal = 'agent_card';
   renderModal();
   ensureModelsLoaded(false);
@@ -1280,10 +1394,11 @@ function renderMentionPopup() {
   popup.classList.add('open');
   popup.innerHTML = '';
   uiState.mentionCandidates.forEach((member, idx) => {
+    const av = resolveContactAvatar(member.name, member.avatarText, member.avatarColor);
     const item = document.createElement('div');
     item.className = `wx-mention-item${idx === uiState.mentionActiveIdx ? ' active' : ''}`;
     item.innerHTML = `
-      <div class="wx-mention-avatar" style="background:${escapeHtml(member.avatarColor || '#2563EB')}">${escapeHtml(member.avatarText || 'AI')}</div>
+      <div class="wx-mention-avatar" style="background:${escapeHtml(av.avatarColor)}">${renderAvatarContent(av)}</div>
       <div class="wx-mention-name">${escapeHtml(member.name)}</div>
       ${member.isAdmin ? '<span class="wx-admin-tag">管理员</span>' : ''}
     `;
@@ -1369,13 +1484,15 @@ function renderMosaicHtml(avatars) {
   const list =
     Array.isArray(avatars) && avatars.length > 0
       ? avatars.slice(0, 9)
-      : [{ avatarText: '群', avatarColor: '#07c160' }];
+      : [{ name: '', avatarText: '群', avatarColor: '#07c160' }];
   const colsClass = list.length <= 1 ? 'cols-1' : list.length <= 4 ? 'cols-2' : 'cols-3';
   const cells = list
-    .map(
-      (a) =>
-        `<div class="wx-mosaic-cell" style="background:${escapeHtml(a.avatarColor)}">${escapeHtml(a.avatarText)}</div>`,
-    )
+    .map((a) => {
+      const av = a.name
+        ? resolveContactAvatar(a.name, a.avatarText, a.avatarColor)
+        : { avatarText: a.avatarText || '群', avatarColor: a.avatarColor || '#07c160', avatarImageUrl: '' };
+      return `<div class="wx-mosaic-cell" style="background:${escapeHtml(av.avatarColor)}">${renderAvatarContent(av)}</div>`;
+    })
     .join('');
   return `<div class="wx-mosaic ${colsClass}">${cells}</div>`;
 }
@@ -1783,7 +1900,8 @@ function renderLeftPane() {
     if (isDm) {
       isTyping = Boolean(entry.isPending);
       previewText = isTyping ? '正在输入…' : entry.lastPreview || '暂无消息';
-      avatarHtml = `<div class="wx-dm-list-avatar" style="background:${escapeHtml(entry.avatarColor || '#2563EB')}">${escapeHtml(entry.avatarText || 'AI')}</div>`;
+      const dmAv = resolveContactAvatar(entry.agentName || entry.name, entry.avatarText, entry.avatarColor);
+      avatarHtml = `<div class="wx-dm-list-avatar" style="background:${escapeHtml(dmAv.avatarColor)}">${renderAvatarContent(dmAv)}</div>`;
       canDelete = true;
       deleteTitle = '删除好友对话';
     } else {
@@ -1913,6 +2031,7 @@ function renderRightSidebar() {
   grid.appendChild(meCell);
 
   for (const member of uiState.activeGroup.members) {
+    const av = resolveContactAvatar(member.name, member.avatarText, member.avatarColor);
     const cell = document.createElement('div');
     cell.className = 'wx-member-cell';
     cell.title = member.isAdmin
@@ -1920,7 +2039,7 @@ function renderRightSidebar() {
       : `${member.name} · 左键查看名片，右键 @ 提及`;
     cell.innerHTML = `
       <div class="wx-member-avatar-wrap">
-        <div class="wx-grid-avatar" style="background:${escapeHtml(member.avatarColor)}">${escapeHtml(member.avatarText)}</div>
+        <div class="wx-grid-avatar" style="background:${escapeHtml(av.avatarColor)}">${renderAvatarContent(av)}</div>
         <button class="wx-admin-badge${member.isAdmin ? ' active' : ''}" type="button" title="${member.isAdmin ? '取消群管理员' : '设为群管理员'}">管</button>
         <button class="wx-remove-badge" type="button" title="移出群聊">&times;</button>
       </div>
@@ -2095,8 +2214,9 @@ function renderDmRightSidebar() {
   const filesList = document.getElementById('wx-dm-files-list');
   if (!profileEl || !sessionsTitle || !sessionsList || !filesTitle || !filesList) return;
 
+  const dmProfAvInfo = resolveContactAvatar(dm.agentName, dm.avatarText, dm.avatarColor);
   profileEl.innerHTML = `
-    <div class="wx-grid-avatar clickable" id="wx-dm-profile-avatar" title="点击查看名片 / 打开角色配置" style="background:${escapeHtml(dm.avatarColor || '#2563EB')};flex-shrink:0;cursor:pointer;">${escapeHtml(dm.avatarText || 'AI')}</div>
+    <div class="wx-grid-avatar clickable" id="wx-dm-profile-avatar" title="点击查看名片 / 修改头像 / 角色配置" style="background:${escapeHtml(dmProfAvInfo.avatarColor)};flex-shrink:0;cursor:pointer;">${renderAvatarContent(dmProfAvInfo)}</div>
     <div class="wx-dm-profile-info">
       <div class="wx-dm-profile-name">
         <span>${escapeHtml(dm.agentName)}</span>
@@ -2372,9 +2492,14 @@ function renderMessages() {
     const errClass = m.error ? ' error' : '';
     const hasText = Boolean(m.text && m.text.trim());
     if (isDm) {
+      const dmMsgAv = resolveContactAvatar(
+        uiState.activeDm.agentName,
+        m.avatarText || uiState.activeDm.avatarText,
+        m.avatarColor || uiState.activeDm.avatarColor,
+      );
       chunks.push(`
         <div class="wx-msg-row agent">
-          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(uiState.activeDm.agentName)}" title="点击查看名片 / 打开角色配置" style="background:${escapeHtml(m.avatarColor || uiState.activeDm.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || uiState.activeDm.avatarText || 'AI')}</div>
+          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(uiState.activeDm.agentName)}" title="点击查看名片 / 修改头像 / 角色配置" style="background:${escapeHtml(dmMsgAv.avatarColor)}">${renderAvatarContent(dmMsgAv)}</div>
           <div class="wx-msg-content">
             ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
             ${imgHtml}
@@ -2384,9 +2509,10 @@ function renderMessages() {
       `);
     } else {
       const adminTag = m.senderIsAdmin ? `<span class="wx-admin-tag">管理员</span>` : '';
+      const grpMsgAv = resolveContactAvatar(m.sender, m.avatarText, m.avatarColor);
       chunks.push(`
         <div class="wx-msg-row agent">
-          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="左键查看名片，右键 @ 提及" style="background:${escapeHtml(m.avatarColor || '#2563EB')}">${escapeHtml(m.avatarText || 'AI')}</div>
+          <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="左键查看名片，右键 @ 提及" style="background:${escapeHtml(grpMsgAv.avatarColor)}">${renderAvatarContent(grpMsgAv)}</div>
           <div class="wx-msg-content">
             <div class="wx-sender-name"><span>${escapeHtml(m.sender)}</span>${adminTag}</div>
             ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
@@ -2961,6 +3087,37 @@ function renderModal() {
       `
       : '';
 
+    const cardAv = resolveContactAvatar(member.name, member.avatarText, member.avatarColor);
+    const hasCustomAvatar = Boolean(uiState.agentAvatars?.[member.name]);
+    const hasCustomImage = Boolean(cardAv.avatarImageUrl);
+    const swatchesHtml = (uiState.avatarColors || [])
+      .map(
+        (c) =>
+          `<button class="wx-color-swatch${cardAv.avatarColor.toLowerCase() === c.toLowerCase() ? ' active' : ''}" type="button" data-color="${escapeHtml(c)}" style="background:${escapeHtml(c)}" title="${escapeHtml(c)}"></button>`,
+      )
+      .join('');
+    const avatarEditorHtml = uiState.editingAvatar
+      ? `
+        <div class="wx-avatar-editor">
+          <div class="wx-avatar-editor-actions">
+            <button class="wx-avatar-editor-btn primary" id="card-avatar-upload-btn" type="button"${uiState.avatarSaving ? ' disabled' : ''}>${uiState.avatarSaving ? '保存中…' : '上传图片'}</button>
+            ${hasCustomImage ? `<button class="wx-avatar-editor-btn" id="card-avatar-clear-img-btn" type="button"${uiState.avatarSaving ? ' disabled' : ''}>移除图片</button>` : ''}
+            ${hasCustomAvatar ? `<button class="wx-avatar-editor-btn danger" id="card-avatar-reset-btn" type="button"${uiState.avatarSaving ? ' disabled' : ''}>恢复默认</button>` : ''}
+            <input id="card-avatar-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" style="display:none" />
+          </div>
+          <div class="wx-avatar-text-row">
+            <label class="wx-card-config-label" for="card-avatar-text-input" style="flex:0 0 auto;">文字头像</label>
+            <input id="card-avatar-text-input" class="wx-avatar-text-input" type="text" maxlength="2" value="${escapeHtml(cardAv.avatarText)}" placeholder="1-2字" />
+            <button class="wx-avatar-editor-btn" id="card-avatar-text-save-btn" type="button"${uiState.avatarSaving ? ' disabled' : ''}>应用文字</button>
+          </div>
+          <div class="wx-color-swatches">
+            ${swatchesHtml}
+            <input id="card-avatar-color-picker" class="wx-color-picker" type="color" value="${escapeHtml(/^#[0-9a-fA-F]{6}$/.test(cardAv.avatarColor) ? cardAv.avatarColor : '#2563EB')}" title="自定义底色" />
+          </div>
+        </div>
+      `
+      : '';
+
     const gearSvg = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>`;
 
     card.innerHTML = `
@@ -2977,7 +3134,10 @@ function renderModal() {
       </div>
       <div class="modal-body">
         <div class="wx-card-profile">
-          <div class="wx-card-avatar" style="background:${escapeHtml(member.avatarColor || '#2563EB')}">${escapeHtml(member.avatarText || 'AI')}</div>
+          <button class="wx-card-avatar${uiState.editingAvatar ? ' editing' : ''}" id="card-avatar-btn" type="button" title="点击修改头像" style="background:${escapeHtml(cardAv.avatarColor)}">
+            ${renderAvatarContent(cardAv)}
+            <span class="wx-card-avatar-mask">更换</span>
+          </button>
           <div class="wx-card-meta">
             <div class="wx-card-name">
               <span>${escapeHtml(member.name)}</span>
@@ -2985,8 +3145,10 @@ function renderModal() {
               <span class="agent-source-tag">${escapeHtml(member.source || 'global')}</span>
             </div>
             <div class="wx-card-desc">${escapeHtml(member.description || '无描述')}</div>
+            <button class="wx-avatar-edit-link" id="card-avatar-toggle-link" type="button">${uiState.editingAvatar ? '收起头像设置' : '更换头像'}</button>
           </div>
         </div>
+        ${avatarEditorHtml}
         ${modelConfigHtml}
         ${
           !isDmView
@@ -3008,6 +3170,111 @@ function renderModal() {
       }
     `;
     card.querySelector('.modal-close').addEventListener('click', close);
+    const toggleAvatarEditor = () => {
+      uiState.editingAvatar = !uiState.editingAvatar;
+      renderModal();
+    };
+    const avatarBtn = card.querySelector('#card-avatar-btn');
+    if (avatarBtn) avatarBtn.addEventListener('click', toggleAvatarEditor);
+    const avatarToggleLink = card.querySelector('#card-avatar-toggle-link');
+    if (avatarToggleLink) avatarToggleLink.addEventListener('click', toggleAvatarEditor);
+
+    const avatarUploadBtn = card.querySelector('#card-avatar-upload-btn');
+    const avatarFileInput = card.querySelector('#card-avatar-file-input');
+    if (avatarUploadBtn && avatarFileInput) {
+      avatarUploadBtn.addEventListener('click', () => {
+        avatarFileInput.value = '';
+        avatarFileInput.click();
+      });
+      avatarFileInput.addEventListener('change', async () => {
+        const file = avatarFileInput.files?.[0];
+        if (!file) return;
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          const { imageBase64, imageExt } = await cropImageToAvatar(file);
+          await saveAgentAvatar(member.name, { imageBase64, imageExt });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '上传头像失败';
+        }
+      });
+    }
+
+    const avatarClearImgBtn = card.querySelector('#card-avatar-clear-img-btn');
+    if (avatarClearImgBtn) {
+      avatarClearImgBtn.addEventListener('click', async () => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await saveAgentAvatar(member.name, { clearImage: true });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '移除图片失败';
+        }
+      });
+    }
+
+    const avatarResetBtn = card.querySelector('#card-avatar-reset-btn');
+    if (avatarResetBtn) {
+      avatarResetBtn.addEventListener('click', async () => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await saveAgentAvatar(member.name, { reset: true });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '恢复默认失败';
+        }
+      });
+    }
+
+    const avatarTextInput = card.querySelector('#card-avatar-text-input');
+    const avatarTextSaveBtn = card.querySelector('#card-avatar-text-save-btn');
+    if (avatarTextInput && avatarTextSaveBtn) {
+      const saveText = async () => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await saveAgentAvatar(member.name, {
+            avatarText: avatarTextInput.value.trim().slice(0, 2),
+          });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '保存文字头像失败';
+        }
+      };
+      avatarTextSaveBtn.addEventListener('click', saveText);
+      avatarTextInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          saveText();
+        }
+      });
+    }
+
+    card.querySelectorAll('.wx-color-swatch').forEach((swatch) => {
+      swatch.addEventListener('click', async () => {
+        const color = swatch.getAttribute('data-color');
+        if (!color) return;
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await saveAgentAvatar(member.name, { avatarColor: color });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '保存底色失败';
+        }
+      });
+    });
+
+    const colorPicker = card.querySelector('#card-avatar-color-picker');
+    if (colorPicker) {
+      colorPicker.addEventListener('change', async () => {
+        const errEl = card.querySelector('#card-error');
+        if (errEl) errEl.textContent = '';
+        try {
+          await saveAgentAvatar(member.name, { avatarColor: colorPicker.value });
+        } catch (err) {
+          if (errEl) errEl.textContent = err?.message || '保存底色失败';
+        }
+      });
+    }
     const modelSel = card.querySelector('#card-model-select');
     const effortSel = card.querySelector('#card-effort-select');
     if (modelSel && effortSel) {
@@ -3084,10 +3351,11 @@ function renderModal() {
       body.appendChild(hint);
 
       for (const agent of uiState.availableAgents) {
+        const av = resolveContactAvatar(agent.name, agent.avatarText, agent.avatarColor);
         const row = document.createElement('div');
         row.className = 'agent-option';
         row.innerHTML = `
-          <div class="wx-avatar" style="background:${escapeHtml(agent.avatarColor)}">${escapeHtml(agent.avatarText)}</div>
+          <div class="wx-avatar" style="background:${escapeHtml(av.avatarColor)}">${renderAvatarContent(av)}</div>
           <div class="agent-option-info">
             <div class="agent-option-name">
               <span>${escapeHtml(agent.name)}</span>
@@ -3137,10 +3405,11 @@ function renderModal() {
     for (const agent of uiState.availableAgents) {
       const memberObj = uiState.activeGroup.members.find((m) => m.name === agent.name);
       const isAdmin = Boolean(memberObj?.isAdmin);
+      const av = resolveContactAvatar(agent.name, agent.avatarText, agent.avatarColor);
       const row = document.createElement('div');
       row.className = 'agent-option';
       row.innerHTML = `
-        <div class="wx-avatar" style="background:${escapeHtml(agent.avatarColor)}">${escapeHtml(agent.avatarText)}</div>
+        <div class="wx-avatar" style="background:${escapeHtml(av.avatarColor)}">${renderAvatarContent(av)}</div>
         <div class="agent-option-info">
           <div class="agent-option-name">
             <span>${escapeHtml(agent.name)}</span>

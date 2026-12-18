@@ -607,7 +607,16 @@ body,
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
   user-select: none;
+}
+
+.wx-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
 }
 
 .wx-avatar.clickable {
@@ -1090,6 +1099,7 @@ body,
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .wx-mention-name {
@@ -1203,6 +1213,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   transition: transform 0.1s ease;
 }
 
@@ -1767,16 +1778,167 @@ body,
 }
 
 .wx-card-avatar {
-  width: 48px;
-  height: 48px;
+  width: 52px;
+  height: 52px;
   border-radius: 7px;
   color: #ffffff;
-  font-size: 17px;
+  font-size: 18px;
   font-weight: 600;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
+  position: relative;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.wx-card-avatar-mask {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 18px;
+  background: rgba(0, 0, 0, 0.56);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.wx-card-avatar:hover .wx-card-avatar-mask,
+.wx-card-avatar.editing .wx-card-avatar-mask {
+  opacity: 1;
+}
+
+.wx-avatar-edit-link {
+  margin-top: 5px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.wx-avatar-edit-link:hover {
+  text-decoration: underline;
+}
+
+.wx-avatar-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 10px 12px;
+}
+
+.wx-avatar-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.wx-avatar-editor-btn {
+  padding: 5px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-chat);
+  color: var(--text-main);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+
+.wx-avatar-editor-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wx-avatar-editor-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.wx-avatar-editor-btn.primary:hover {
+  background: #06ad56;
+  color: #ffffff;
+}
+
+.wx-avatar-editor-btn.danger:hover {
+  border-color: #ef4444;
+  color: #ef4444;
+}
+
+.wx-avatar-editor-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wx-avatar-text-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wx-avatar-text-input {
+  width: 68px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-chat);
+  color: var(--text-main);
+  font-size: 12.5px;
+  text-align: center;
+  outline: none;
+}
+
+.wx-avatar-text-input:focus {
+  border-color: var(--accent);
+}
+
+.wx-color-swatches {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wx-color-swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+
+.wx-color-swatch:hover {
+  transform: scale(1.1);
+}
+
+.wx-color-swatch.active {
+  border-color: var(--text-main);
+  box-shadow: 0 0 0 1px var(--bg-chat) inset;
+}
+
+.wx-color-picker {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
 }
 
 .wx-card-meta {

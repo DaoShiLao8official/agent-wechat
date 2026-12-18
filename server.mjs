@@ -19,6 +19,7 @@ const APP_URI = 'ui://agent-group-chat/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 const MAX_CONCURRENCY = 4;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DISPATCH_DEPTH = 4;
 const ADMIN_PROMPT_VERSION = 2;
 const GROUP_FORMAT_VERSION = 2;
@@ -57,6 +58,17 @@ const IMAGE_MIME_BY_EXT = {
   '.bmp': 'image/bmp',
 };
 
+const AVATAR_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+};
+
+const avatarDataUrlCache = new Map(); // filePath -> { mtimeMs, dataUrl }
+
 function isImageFile(fileName) {
   const ext = path.extname(String(fileName || '')).toLowerCase();
   return Boolean(IMAGE_MIME_BY_EXT[ext]);
@@ -83,7 +95,101 @@ const announcementsRootDir = path.join(dataDir, 'announcements');
 fs.mkdirSync(announcementsRootDir, { recursive: true });
 const dmFilesRootDir = path.join(dataDir, 'dm_files');
 fs.mkdirSync(dmFilesRootDir, { recursive: true });
+const avatarsRootDir = path.join(dataDir, 'avatars');
+fs.mkdirSync(avatarsRootDir, { recursive: true });
 const stateFilePath = path.join(dataDir, 'state.json');
+
+function loadAvatarDataUrl(filePath) {
+  if (!filePath) return null;
+  try {
+    const resolved = path.resolve(filePath);
+    const rootPrefix = normalizePathKey(avatarsRootDir) + path.sep;
+    if (!normalizePathKey(resolved).startsWith(rootPrefix)) return null;
+    if (!fs.existsSync(resolved)) {
+      avatarDataUrlCache.delete(resolved);
+      return null;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = AVATAR_MIME_BY_EXT[ext];
+    if (!mime) return null;
+    const st = fs.statSync(resolved);
+    const cached = avatarDataUrlCache.get(resolved);
+    if (cached && cached.mtimeMs === st.mtimeMs) {
+      return cached.dataUrl;
+    }
+    const buf = fs.readFileSync(resolved);
+    if (buf.length > MAX_AVATAR_BYTES) return null;
+    const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+    avatarDataUrlCache.set(resolved, { mtimeMs: st.mtimeMs, dataUrl });
+    return dataUrl;
+  } catch {
+    return null;
+  }
+}
+
+function removeAvatarFileSafe(filePath) {
+  if (!filePath) return;
+  try {
+    const resolved = path.resolve(filePath);
+    const rootPrefix = normalizePathKey(avatarsRootDir) + path.sep;
+    if (normalizePathKey(resolved).startsWith(rootPrefix)) {
+      avatarDataUrlCache.delete(resolved);
+      if (fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function normalizeAgentAvatars(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const agentName = String(k || '').trim();
+    if (!agentName || !v || typeof v !== 'object') continue;
+    const entry = {};
+    if (typeof v.avatarText === 'string' && v.avatarText.trim()) {
+      entry.avatarText = v.avatarText.trim().slice(0, 2);
+    }
+    if (typeof v.avatarColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(v.avatarColor.trim())) {
+      entry.avatarColor = v.avatarColor.trim();
+    }
+    if (typeof v.avatarImagePath === 'string' && v.avatarImagePath.trim()) {
+      entry.avatarImagePath = v.avatarImagePath.trim();
+    }
+    if (entry.avatarText || entry.avatarColor || entry.avatarImagePath) {
+      out[agentName] = entry;
+    }
+  }
+  return out;
+}
+
+function getPublicAgentAvatars() {
+  const raw = state.agentAvatars && typeof state.agentAvatars === 'object' ? state.agentAvatars : {};
+  const result = {};
+  for (const [agentName, entry] of Object.entries(raw)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const avatarImageUrl = entry.avatarImagePath ? loadAvatarDataUrl(entry.avatarImagePath) : null;
+    if (entry.avatarText || entry.avatarColor || avatarImageUrl) {
+      result[agentName] = {
+        ...(entry.avatarText ? { avatarText: entry.avatarText } : {}),
+        ...(entry.avatarColor ? { avatarColor: entry.avatarColor } : {}),
+        ...(avatarImageUrl ? { avatarImageUrl } : {}),
+      };
+    }
+  }
+  return result;
+}
+
+function applyAvatarOverride(agentName, fallbackText, fallbackColor) {
+  const entry = state.agentAvatars?.[agentName];
+  return {
+    avatarText: entry?.avatarText || fallbackText,
+    avatarColor: entry?.avatarColor || fallbackColor,
+  };
+}
 
 function getGroupFilesDir(groupId) {
   const safeId = String(groupId).replace(/[^A-Za-z0-9_-]/g, '_');
@@ -783,6 +889,7 @@ function loadState() {
       const dms = Array.isArray(parsed.dms)
         ? parsed.dms.map(normalizeDm).filter((d) => d.agentName)
         : [];
+      const agentAvatars = normalizeAgentAvatars(parsed.agentAvatars);
       if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
         const groups = parsed.groups.map(normalizeGroup);
         const activeGroupId = groups.some((g) => g.id === parsed.activeGroupId)
@@ -793,7 +900,7 @@ function loadState() {
           : dms[0]?.id || null;
         const activeChatType =
           parsed.activeChatType === 'dm' && activeDmId ? 'dm' : 'group';
-        return { activeChatType, activeGroupId, activeDmId, groups, dms };
+        return { activeChatType, activeGroupId, activeDmId, groups, dms, agentAvatars };
       }
       if (Array.isArray(parsed.members) || Array.isArray(parsed.messages)) {
         const g = normalizeGroup({
@@ -807,6 +914,7 @@ function loadState() {
           activeDmId: null,
           groups: [g],
           dms,
+          agentAvatars,
         };
       }
     }
@@ -820,6 +928,7 @@ function loadState() {
     activeDmId: null,
     groups: [initial],
     dms: [],
+    agentAvatars: {},
   };
 }
 
@@ -2553,10 +2662,10 @@ function summarizeGroup(g) {
     lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
     pendingAgents: pending,
     avatars: [
-      { avatarText: '我', avatarColor: '#07c160' },
+      { name: '', avatarText: '我', avatarColor: '#07c160' },
       ...g.members.slice(0, 8).map((m) => ({
-        avatarText: m.avatarText,
-        avatarColor: m.avatarColor,
+        name: m.name,
+        ...applyAvatarOverride(m.name, m.avatarText, m.avatarColor),
       })),
     ],
   };
@@ -2594,8 +2703,7 @@ function summarizeDm(d) {
     id: d.id,
     agentName: d.agentName,
     name: d.agentName,
-    avatarText: d.avatarText,
-    avatarColor: d.avatarColor,
+    ...applyAvatarOverride(d.agentName, d.avatarText, d.avatarColor),
     updatedAt: d.updatedAt || d.createdAt,
     unreadCount: d.unreadCount || 0,
     lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
@@ -2606,6 +2714,7 @@ function summarizeDm(d) {
 
 function getPublicState() {
   if (!Array.isArray(state.dms)) state.dms = [];
+  if (!state.agentAvatars || typeof state.agentAvatars !== 'object') state.agentAvatars = {};
   const activeGroup = getGroup();
   const activeDmObj = state.activeChatType === 'dm' ? getDm() : null;
   if (state.activeChatType === 'dm' && !activeDmObj) {
@@ -2618,8 +2727,7 @@ function getPublicState() {
   const availableAgents = scannedAgents.map((a) => ({
     name: a.name,
     description: a.description,
-    avatarText: a.avatarText,
-    avatarColor: a.avatarColor,
+    ...applyAvatarOverride(a.name, a.avatarText, a.avatarColor),
     source: a.source,
     filePath: a.filePath || '',
     inGroup: activeGroup.members.some((m) => m.name === a.name),
@@ -2668,8 +2776,7 @@ function getPublicState() {
       id: activeDmObj.id,
       agentName: activeDmObj.agentName,
       description: activeDmObj.description || '',
-      avatarText: activeDmObj.avatarText,
-      avatarColor: activeDmObj.avatarColor,
+      ...applyAvatarOverride(activeDmObj.agentName, activeDmObj.avatarText, activeDmObj.avatarColor),
       source: activeDmObj.source || 'global',
       filePath: scannedMap.get(activeDmObj.agentName)?.filePath || '',
       activeSessionId: activeSession.id,
@@ -2734,8 +2841,7 @@ function getPublicState() {
       members: activeGroup.members.map((m) => ({
         name: m.name,
         description: m.description,
-        avatarText: m.avatarText,
-        avatarColor: m.avatarColor,
+        ...applyAvatarOverride(m.name, m.avatarText, m.avatarColor),
         source: m.source,
         filePath: scannedMap.get(m.name)?.filePath || '',
         isAdmin: Boolean(m.isAdmin),
@@ -2757,6 +2863,8 @@ function getPublicState() {
     activeDm: activeDmPublic,
     hasAnyPending: hasAnyPending(),
     availableAgents,
+    agentAvatars: getPublicAgentAvatars(),
+    avatarColors: AVATAR_COLORS,
     agentsDir: path.join(os.homedir(), '.gemini', 'config', 'agents'),
     defaultWorkspaceDir: process.cwd(),
   };
@@ -3297,6 +3405,25 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           fileId: { type: 'string' },
         },
         required: ['dmId', 'fileId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_set_agent_avatar',
+      title: 'Customize a contact avatar (image, text, or color)',
+      description: 'Internal app tool to set or reset a custom avatar for an agent contact.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          agentName: { type: 'string' },
+          avatarText: { type: 'string' },
+          avatarColor: { type: 'string' },
+          imageBase64: { type: 'string' },
+          imageExt: { type: 'string' },
+          clearImage: { type: 'boolean' },
+          reset: { type: 'boolean' },
+        },
+        required: ['agentName'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -4344,6 +4471,95 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     return {
       content: [{ type: 'text', text: 'Deleted DM file' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_set_agent_avatar') {
+    const agentName = String(args.agentName || '').trim();
+    if (!agentName) {
+      throw new Error('agentName is required.');
+    }
+    if (!state.agentAvatars || typeof state.agentAvatars !== 'object') {
+      state.agentAvatars = {};
+    }
+    const existing = state.agentAvatars[agentName] || {};
+
+    if (args.reset) {
+      if (existing.avatarImagePath) {
+        removeAvatarFileSafe(existing.avatarImagePath);
+      }
+      delete state.agentAvatars[agentName];
+      saveState();
+      return {
+        content: [{ type: 'text', text: `Reset avatar for ${agentName}` }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const next = { ...existing };
+
+    if (args.clearImage) {
+      if (next.avatarImagePath) {
+        removeAvatarFileSafe(next.avatarImagePath);
+      }
+      delete next.avatarImagePath;
+    }
+
+    if (typeof args.imageBase64 === 'string' && args.imageBase64.trim()) {
+      const cleaned = args.imageBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+      const rawExt = String(args.imageExt || '.png').trim().toLowerCase();
+      const ext = rawExt.startsWith('.') ? rawExt : `.${rawExt}`;
+      if (!AVATAR_MIME_BY_EXT[ext]) {
+        throw new Error(`Unsupported avatar image format: ${ext}`);
+      }
+      const buf = Buffer.from(cleaned, 'base64');
+      if (buf.length === 0) {
+        throw new Error('Avatar image data is empty.');
+      }
+      if (buf.length > MAX_AVATAR_BYTES) {
+        throw new Error(`Avatar image exceeds ${MAX_AVATAR_BYTES / (1024 * 1024)} MB limit.`);
+      }
+      const safeName = agentName.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'agent';
+      const fileName = `${safeName}_${Date.now()}${ext}`;
+      fs.mkdirSync(avatarsRootDir, { recursive: true });
+      const filePath = path.join(avatarsRootDir, fileName);
+      fs.writeFileSync(filePath, buf);
+      if (existing.avatarImagePath && path.resolve(existing.avatarImagePath) !== path.resolve(filePath)) {
+        removeAvatarFileSafe(existing.avatarImagePath);
+      }
+      next.avatarImagePath = filePath;
+    }
+
+    if (typeof args.avatarText === 'string') {
+      const trimmed = args.avatarText.trim().slice(0, 2);
+      if (trimmed) {
+        next.avatarText = trimmed;
+      } else {
+        delete next.avatarText;
+      }
+    }
+
+    if (typeof args.avatarColor === 'string') {
+      const color = args.avatarColor.trim();
+      if (!color) {
+        delete next.avatarColor;
+      } else if (/^#[0-9a-fA-F]{3,8}$/.test(color)) {
+        next.avatarColor = color;
+      } else {
+        throw new Error(`Invalid avatar color: ${color}`);
+      }
+    }
+
+    if (next.avatarText || next.avatarColor || next.avatarImagePath) {
+      state.agentAvatars[agentName] = next;
+    } else {
+      delete state.agentAvatars[agentName];
+    }
+
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Updated avatar for ${agentName}` }],
       structuredContent: getPublicState(),
     };
   }
