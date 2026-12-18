@@ -463,8 +463,36 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
   });
 }
 
+function makeNewGroupSession(title = '默认会话') {
+  const now = Date.now();
+  return {
+    id: `gs_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title: String(title || '默认会话').trim() || '默认会话',
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+    pendingReviews: [],
+    memberStates: {},
+  };
+}
+
+function normalizeGroupSession(s) {
+  const now = Date.now();
+  return {
+    id: s?.id || `gs_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title: typeof s?.title === 'string' && s.title.trim() ? s.title.trim() : '默认会话',
+    createdAt: s?.createdAt || now,
+    updatedAt: s?.updatedAt || s?.createdAt || now,
+    messages: Array.isArray(s?.messages) ? s.messages : [],
+    pendingReviews: Array.isArray(s?.pendingReviews) ? s.pendingReviews : [],
+    memberStates:
+      s?.memberStates && typeof s.memberStates === 'object' ? { ...s.memberStates } : {},
+  };
+}
+
 function makeNewGroup(name = 'Agent 群聊', workspaceDir = '') {
   const now = Date.now();
+  const firstSession = makeNewGroupSession('默认会话');
   return {
     id: `g_${now}_${Math.random().toString(36).slice(2, 7)}`,
     name: name.trim() || 'Agent 群聊',
@@ -475,14 +503,120 @@ function makeNewGroup(name = 'Agent 群聊', workspaceDir = '') {
     updatedAt: now,
     unreadCount: 0,
     members: [],
-    messages: [],
     files: [],
-    pendingReviews: [],
+    activeSessionId: firstSession.id,
+    sessions: [firstSession],
   };
 }
 
-function formatGroupHistoryForDm(group) {
-  const relevant = (group.messages || []).filter(
+function normalizeGroup(g) {
+  const now = Date.now();
+  const members = Array.isArray(g?.members) ? g.members : [];
+  let sessions;
+  let activeSessionId;
+
+  if (Array.isArray(g?.sessions) && g.sessions.length > 0) {
+    sessions = g.sessions.map(normalizeGroupSession);
+    activeSessionId = sessions.some((s) => s.id === g.activeSessionId)
+      ? g.activeSessionId
+      : sessions[0].id;
+  } else {
+    // Migrate legacy single-session group -> sessions[0] preserving all history & member states
+    const migrated = makeNewGroupSession('默认会话');
+    migrated.createdAt = g?.createdAt || now;
+    migrated.messages = Array.isArray(g?.messages) ? g.messages : [];
+    migrated.pendingReviews = Array.isArray(g?.pendingReviews) ? g.pendingReviews : [];
+    const lastMsg = migrated.messages[migrated.messages.length - 1];
+    migrated.updatedAt = lastMsg?.timestamp || g?.updatedAt || migrated.createdAt;
+    const firstUserMsg = migrated.messages.find((m) => m.role === 'user' && m.text);
+    if (firstUserMsg?.text) {
+      const clean = firstUserMsg.text.replace(/\s+/g, ' ').trim();
+      migrated.title = clean.length > 20 ? clean.slice(0, 19) + '…' : clean;
+    }
+    for (const m of members) {
+      if (!m?.name) continue;
+      migrated.memberStates[m.name] = {
+        conversationId: m.conversationId || null,
+        fallbackMode: Boolean(m.fallbackMode),
+        lastSeenMsgIndex: Number(m.lastSeenMsgIndex) || 0,
+        seenAnnouncementVersion:
+          m.seenAnnouncementVersion !== undefined ? Number(m.seenAnnouncementVersion) : -1,
+        seenAdminStatus: m.seenAdminStatus !== undefined ? m.seenAdminStatus : null,
+        seenAdminPromptVersion: Number(m.seenAdminPromptVersion) || 0,
+        seenGroupFormatVersion: Number(m.seenGroupFormatVersion) || 0,
+        seenWorkspaceDir: typeof m.seenWorkspaceDir === 'string' ? m.seenWorkspaceDir : '',
+      };
+    }
+    sessions = [migrated];
+    activeSessionId = migrated.id;
+  }
+
+  return {
+    id: g?.id || `g_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    name: g?.name || 'Agent 群聊',
+    workspaceDir: typeof g?.workspaceDir === 'string' ? g.workspaceDir : '',
+    announcement: typeof g?.announcement === 'string' ? g.announcement : '',
+    announcementVersion: Number(g?.announcementVersion) || 0,
+    createdAt: g?.createdAt || now,
+    updatedAt: g?.updatedAt || g?.createdAt || now,
+    unreadCount: Number(g?.unreadCount) || 0,
+    members: members.map((m) => ({
+      name: m.name,
+      description: m.description || '',
+      avatarText: m.avatarText || makeAvatarText(m.name || 'AI'),
+      avatarColor: m.avatarColor || hashColor(m.name || 'AI'),
+      source: m.source || 'global',
+      isAdmin: Boolean(m.isAdmin),
+      model: typeof m.model === 'string' ? m.model : '',
+      effort: typeof m.effort === 'string' ? m.effort : '',
+    })),
+    files: Array.isArray(g?.files) ? g.files : [],
+    activeSessionId,
+    sessions,
+  };
+}
+
+function getGroupSession(group, sessionId) {
+  if (!group) return null;
+  if (!Array.isArray(group.sessions) || group.sessions.length === 0) {
+    const fresh = makeNewGroupSession('默认会话');
+    group.sessions = [fresh];
+    group.activeSessionId = fresh.id;
+  }
+  if (sessionId) {
+    const found = group.sessions.find((s) => s.id === sessionId);
+    if (found) return found;
+  }
+  const active = group.sessions.find((s) => s.id === group.activeSessionId) || group.sessions[0];
+  group.activeSessionId = active.id;
+  if (!Array.isArray(active.messages)) active.messages = [];
+  if (!Array.isArray(active.pendingReviews)) active.pendingReviews = [];
+  if (!active.memberStates || typeof active.memberStates !== 'object') active.memberStates = {};
+  return active;
+}
+
+function getMemberSessionState(session, agentName) {
+  if (!session.memberStates || typeof session.memberStates !== 'object') {
+    session.memberStates = {};
+  }
+  if (!session.memberStates[agentName]) {
+    session.memberStates[agentName] = {
+      conversationId: null,
+      fallbackMode: false,
+      lastSeenMsgIndex: 0,
+      seenAnnouncementVersion: -1,
+      seenAdminStatus: null,
+      seenAdminPromptVersion: 0,
+      seenGroupFormatVersion: 0,
+      seenWorkspaceDir: '',
+    };
+  }
+  return session.memberStates[agentName];
+}
+
+function formatGroupHistoryForDm(group, groupSession = null) {
+  const sess = groupSession || getGroupSession(group);
+  const relevant = (sess?.messages || []).filter(
     (m) => m.role === 'user' || m.role === 'agent',
   );
   if (relevant.length === 0) return '';
@@ -546,17 +680,19 @@ function makeNewDmSession({
     files: [],
   };
   if (mode === 'from_group' && sourceGroup) {
+    const srcSession = getGroupSession(sourceGroup);
     session.sourceGroupId = sourceGroup.id;
+    session.sourceGroupSessionId = srcSession?.id || null;
     session.sourceGroupName = sourceGroup.name || '群聊';
     session.workspaceDir = (sourceGroup.workspaceDir || '').trim();
     if (sourceMember) {
       session.model = (sourceMember.model || '').trim();
       session.effort = (sourceMember.effort || '').trim();
     }
-    session.sourceGroupMsgCount = (sourceGroup.messages || []).length;
+    session.sourceGroupMsgCount = (srcSession?.messages || []).length;
     session.sourceGroupAnnVer = Number(sourceGroup.announcementVersion) || 0;
     session.seededAnnouncement = (sourceGroup.announcement || '').trim();
-    session.seededGroupTranscript = formatGroupHistoryForDm(sourceGroup);
+    session.seededGroupTranscript = formatGroupHistoryForDm(sourceGroup, srcSession);
     session.seededGroupFilesNote = formatGroupFilesNoteForDm(sourceGroup);
     session.title = `来自「${session.sourceGroupName}」`;
     const wsNote = session.workspaceDir ? `，已继承群工作区` : '';
@@ -648,20 +784,7 @@ function loadState() {
         ? parsed.dms.map(normalizeDm).filter((d) => d.agentName)
         : [];
       if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
-        const groups = parsed.groups.map((g) => ({
-          id: g.id || `g_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          name: g.name || 'Agent 群聊',
-          workspaceDir: typeof g.workspaceDir === 'string' ? g.workspaceDir : '',
-          announcement: typeof g.announcement === 'string' ? g.announcement : '',
-          announcementVersion: Number(g.announcementVersion) || 0,
-          createdAt: g.createdAt || Date.now(),
-          updatedAt: g.updatedAt || g.createdAt || Date.now(),
-          unreadCount: Number(g.unreadCount) || 0,
-          members: Array.isArray(g.members) ? g.members : [],
-          messages: Array.isArray(g.messages) ? g.messages : [],
-          files: Array.isArray(g.files) ? g.files : [],
-          pendingReviews: Array.isArray(g.pendingReviews) ? g.pendingReviews : [],
-        }));
+        const groups = parsed.groups.map(normalizeGroup);
         const activeGroupId = groups.some((g) => g.id === parsed.activeGroupId)
           ? parsed.activeGroupId
           : groups[0].id;
@@ -673,11 +796,11 @@ function loadState() {
         return { activeChatType, activeGroupId, activeDmId, groups, dms };
       }
       if (Array.isArray(parsed.members) || Array.isArray(parsed.messages)) {
-        const g = makeNewGroup('Agent 群聊');
-        g.members = Array.isArray(parsed.members) ? parsed.members : [];
-        g.messages = Array.isArray(parsed.messages) ? parsed.messages : [];
-        const lastMsg = g.messages[g.messages.length - 1];
-        if (lastMsg?.timestamp) g.updatedAt = lastMsg.timestamp;
+        const g = normalizeGroup({
+          name: 'Agent 群聊',
+          members: Array.isArray(parsed.members) ? parsed.members : [],
+          messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+        });
         return {
           activeChatType: 'group',
           activeGroupId: g.id,
@@ -723,7 +846,7 @@ function getGroup(groupId) {
     state.activeGroupId = active.id;
   }
   if (!Array.isArray(active.files)) active.files = [];
-  if (!Array.isArray(active.pendingReviews)) active.pendingReviews = [];
+  getGroupSession(active);
   return active;
 }
 
@@ -859,8 +982,8 @@ function extractGroupFileBlocks(responseText) {
   };
 }
 
-// Per-group pending agents: Map<groupId, Set<agentName>>
-const pendingByGroup = new Map();
+// Per-group-session pending agents: Map<`${groupId}::${sessionId}`, Set<agentName>>
+const pendingByGroupSession = new Map();
 const agentQueues = new Map();
 // Per-DM-session pending keys: Set<`${dmId}::${sessionId}`>
 const pendingDmSessions = new Set();
@@ -911,18 +1034,41 @@ function isDmPending(dmId) {
   return false;
 }
 
-function getPendingSet(groupId) {
-  let set = pendingByGroup.get(groupId);
+function getPendingSet(groupId, sessionId) {
+  const key = `${groupId}::${sessionId}`;
+  let set = pendingByGroupSession.get(key);
   if (!set) {
     set = new Set();
-    pendingByGroup.set(groupId, set);
+    pendingByGroupSession.set(key, set);
   }
   return set;
 }
 
+function getGroupPendingAgents(groupId) {
+  const prefix = `${groupId}::`;
+  const names = new Set();
+  for (const [key, set] of pendingByGroupSession.entries()) {
+    if (key.startsWith(prefix)) {
+      for (const n of set) names.add(n);
+    }
+  }
+  return Array.from(names);
+}
+
+function clearGroupPending(groupId) {
+  const prefix = `${groupId}::`;
+  for (const key of Array.from(pendingByGroupSession.keys())) {
+    if (key.startsWith(prefix)) pendingByGroupSession.delete(key);
+  }
+}
+
+function clearGroupSessionPending(groupId, sessionId) {
+  pendingByGroupSession.delete(`${groupId}::${sessionId}`);
+}
+
 function hasAnyPending() {
   if (pendingDmSessions.size > 0) return true;
-  for (const set of pendingByGroup.values()) {
+  for (const set of pendingByGroupSession.values()) {
     if (set.size > 0) return true;
   }
   return false;
@@ -943,13 +1089,13 @@ function releaseSlot() {
   if (next) next();
 }
 
-function enqueueForAgent(groupId, agentName, taskFn) {
-  const key = `${groupId}::${agentName}`;
+function enqueueForAgent(groupId, sessionId, agentName, taskFn) {
+  const key = `${groupId}::${sessionId}::${agentName}`;
   const prev = agentQueues.get(key) || Promise.resolve();
   const next = prev
     .catch(() => {})
     .then(async () => {
-      const pSet = getPendingSet(groupId);
+      const pSet = getPendingSet(groupId, sessionId);
       pSet.add(agentName);
       try {
         await acquireSlot();
@@ -1237,6 +1383,7 @@ function parseOrderedReplySegments(text, groupFilesDir, workspaceDir = '') {
 function buildIncrementalPrompt(
   group,
   member,
+  memberState,
   newMessages,
   includeFallbackSystemPrompt,
   agentDef,
@@ -1261,11 +1408,11 @@ function buildIncrementalPrompt(
   const filesIndex = formatGroupFilesIndex(group);
   const announcementText = (group.announcement || '').trim();
   const announcementVer = Number(group.announcementVersion) || 0;
-  const memberSeenVer = Number(member.seenAnnouncementVersion) || 0;
+  const memberSeenVer = Number(memberState.seenAnnouncementVersion) || 0;
   const isAdmin = Boolean(member.isAdmin);
-  const seenAdminStatus = member.seenAdminStatus;
-  const seenAdminPromptVersion = Number(member.seenAdminPromptVersion) || 0;
-  const seenGroupFormatVersion = Number(member.seenGroupFormatVersion) || 0;
+  const seenAdminStatus = memberState.seenAdminStatus;
+  const seenAdminPromptVersion = Number(memberState.seenAdminPromptVersion) || 0;
+  const seenGroupFormatVersion = Number(memberState.seenGroupFormatVersion) || 0;
   const lines = [];
 
   const adminPromptBlock = `【群管理员权限与验收规范】
@@ -1276,7 +1423,7 @@ function buildIncrementalPrompt(
 4. 验收未通过时：简短指出问题所在，并先询问用户的看法，等待用户决定如何处理；此时不要 @ 任何 AI 成员，不要私自反复打回造成循环。
 5. 克制使用：不需要他人继续处理时切勿随意 @ 其他成员。`;
 
-  if (!member.conversationId) {
+  if (!memberState.conversationId) {
     if (includeFallbackSystemPrompt && agentDef?.body) {
       lines.push(`以下是你的角色设定，请严格遵守：\n${agentDef.body}\n---`);
     }
@@ -1322,7 +1469,7 @@ function buildIncrementalPrompt(
       );
     }
     const currentWs = (group.workspaceDir || '').trim();
-    const seenWs = (member.seenWorkspaceDir || '').trim();
+    const seenWs = (memberState.seenWorkspaceDir || '').trim();
     if (currentWs !== seenWs) {
       lines.push(
         currentWs
@@ -1355,6 +1502,7 @@ function buildIncrementalPrompt(
 
 async function runAgentReply(
   groupId,
+  sessionId,
   memberName,
   targetMessageIndex,
   dispatchDepth = 0,
@@ -1362,11 +1510,14 @@ async function runAgentReply(
 ) {
   const group = state.groups.find((g) => g.id === groupId);
   if (!group) return;
+  const session = (group.sessions || []).find((s) => s.id === sessionId);
+  if (!session) return;
   const member = group.members.find((m) => m.name === memberName);
   if (!member) return;
+  const memberState = getMemberSessionState(session, memberName);
 
-  const startIndex = Math.max(0, member.lastSeenMsgIndex || 0);
-  const relevantMessages = group.messages
+  const startIndex = Math.max(0, memberState.lastSeenMsgIndex || 0);
+  const relevantMessages = (session.messages || [])
     .slice(startIndex, targetMessageIndex)
     .filter((m) => m.role === 'user' || (m.role === 'agent' && m.sender !== memberName));
 
@@ -1387,6 +1538,7 @@ async function runAgentReply(
     const prompt = buildIncrementalPrompt(
       group,
       member,
+      memberState,
       relevantMessages,
       !useNativeAgentFlag,
       agentDef,
@@ -1399,16 +1551,16 @@ async function runAgentReply(
     if (useNativeAgentFlag) {
       args.push('--agent', memberName);
     }
-    if (member.conversationId) {
-      args.push('--conversation', member.conversationId);
+    if (memberState.conversationId) {
+      args.push('--conversation', memberState.conversationId);
     }
     args.push(...resolveModelAndEffortArgs(member.model, member.effort));
     return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
   };
 
-  let res = await tryRun(!member.fallbackMode);
+  let res = await tryRun(!memberState.fallbackMode);
 
-  if (res.code !== 0 && !member.fallbackMode && !member.conversationId) {
+  if (res.code !== 0 && !memberState.fallbackMode && !memberState.conversationId) {
     const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
     if (
       combined.includes('agent') ||
@@ -1416,16 +1568,19 @@ async function runAgentReply(
       combined.includes('not found') ||
       combined.includes('mainagent')
     ) {
-      member.fallbackMode = true;
+      memberState.fallbackMode = true;
       res = await tryRun(false);
     }
   }
 
   const currentGroup = state.groups.find((g) => g.id === groupId);
   if (!currentGroup) return;
-  if (!Array.isArray(currentGroup.pendingReviews)) currentGroup.pendingReviews = [];
+  const currentSession = (currentGroup.sessions || []).find((s) => s.id === sessionId);
+  if (!currentSession) return;
+  if (!Array.isArray(currentSession.pendingReviews)) currentSession.pendingReviews = [];
   const currentMember = currentGroup.members.find((m) => m.name === memberName);
   if (!currentMember) return;
+  const currentMemberState = getMemberSessionState(currentSession, memberName);
 
   const parsed = parseAgyStreamJsonOutput(res.stdout) || parseAgyJsonOutput(res.stdout);
   const now = Date.now();
@@ -1436,13 +1591,13 @@ async function runAgentReply(
 
   if (res.code === 0 && parsed && typeof parsed.response === 'string') {
     if (parsed.conversation_id) {
-      currentMember.conversationId = parsed.conversation_id;
+      currentMemberState.conversationId = parsed.conversation_id;
     }
-    currentMember.seenAnnouncementVersion = Number(currentGroup.announcementVersion) || 0;
-    currentMember.seenAdminStatus = Boolean(currentMember.isAdmin);
-    currentMember.seenAdminPromptVersion = currentMember.isAdmin ? ADMIN_PROMPT_VERSION : 0;
-    currentMember.seenGroupFormatVersion = GROUP_FORMAT_VERSION;
-    currentMember.seenWorkspaceDir = effectiveWorkspaceDir;
+    currentMemberState.seenAnnouncementVersion = Number(currentGroup.announcementVersion) || 0;
+    currentMemberState.seenAdminStatus = Boolean(currentMember.isAdmin);
+    currentMemberState.seenAdminPromptVersion = currentMember.isAdmin ? ADMIN_PROMPT_VERSION : 0;
+    currentMemberState.seenGroupFormatVersion = GROUP_FORMAT_VERSION;
+    currentMemberState.seenWorkspaceDir = effectiveWorkspaceDir;
 
     // 1. Sync any files written directly into groupFilesDir by the agent
     const diskAdded = syncExternalFilesFromDisk(currentGroup, currentMember.name, beforeMtimes);
@@ -1587,7 +1742,7 @@ async function runAgentReply(
       lastPushedMsgId = msgId;
       if (seg.type === 'image') {
         const f = seg.file;
-        currentGroup.messages.push({
+        currentSession.messages.push({
           id: msgId,
           role: 'agent',
           sender: currentMember.name,
@@ -1609,7 +1764,7 @@ async function runAgentReply(
           error: false,
         });
       } else {
-        currentGroup.messages.push({
+        currentSession.messages.push({
           id: msgId,
           role: 'agent',
           sender: currentMember.name,
@@ -1633,7 +1788,7 @@ async function runAgentReply(
 
     // Advance only to targetMessageIndex so concurrent replies from OTHER agents
     // appended after targetMessageIndex remain visible to this agent on its next turn!
-    currentMember.lastSeenMsgIndex = targetMessageIndex;
+    currentMemberState.lastSeenMsgIndex = targetMessageIndex;
 
     // Group Admin permission: an admin AI can @-mention other members to wake and assign tasks,
     // establishing an explicit assignment-review relationship.
@@ -1643,10 +1798,10 @@ async function runAgentReply(
       if (mentionedOthers.length > 0) {
         if (dispatchDepth < MAX_DISPATCH_DEPTH) {
           dispatchedTargets = mentionedOthers;
-          dispatchTargetMsgIndex = currentGroup.messages.length;
+          dispatchTargetMsgIndex = currentSession.messages.length;
           const assigneeNames = mentionedOthers.map((t) => t.name);
           // Replace any older uncompleted review batch from this same admin covering the same assignees
-          currentGroup.pendingReviews = currentGroup.pendingReviews
+          currentSession.pendingReviews = currentSession.pendingReviews
             .map((batch) => {
               if (batch.adminName !== currentMember.name) return batch;
               const remaining = (batch.pendingAssignees || []).filter(
@@ -1656,7 +1811,7 @@ async function runAgentReply(
             })
             .filter((batch) => (batch.pendingAssignees || []).length > 0);
 
-          currentGroup.pendingReviews.push({
+          currentSession.pendingReviews.push({
             id: `rev_${now}_${Math.random().toString(36).slice(2, 7)}`,
             adminName: currentMember.name,
             dispatchMsgId: lastPushedMsgId,
@@ -1667,7 +1822,7 @@ async function runAgentReply(
             createdAt: now,
           });
         } else {
-          currentGroup.messages.push({
+          currentSession.messages.push({
             id: `m_${now + pushedMsgCount + 1}_${Math.random().toString(36).slice(2, 8)}`,
             role: 'system',
             sender: 'system',
@@ -1683,7 +1838,7 @@ async function runAgentReply(
       res.stderr.trim() ||
       res.stdout.trim() ||
       `agy 进程退出，错误码 ${res.code}`;
-    currentGroup.messages.push({
+    currentSession.messages.push({
       id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
       role: 'agent',
       sender: currentMember.name,
@@ -1700,7 +1855,7 @@ async function runAgentReply(
   // Check if this member's reply fulfills an active assignment-review relationship.
   // ONLY when such a relationship exists does the assigning admin get woken up to review!
   const remainingBatches = [];
-  for (const batch of currentGroup.pendingReviews) {
+  for (const batch of currentSession.pendingReviews) {
     const batchMinIndex = Number(batch.dispatchMsgIndex) || 0;
     if (
       !Array.isArray(batch.pendingAssignees) ||
@@ -1722,14 +1877,15 @@ async function runAgentReply(
         reviewWakeups.push({
           adminName: adminMember.name,
           assignees: Array.isArray(batch.allAssignees) ? batch.allAssignees : [currentMember.name],
-          targetMsgIndex: currentGroup.messages.length,
+          targetMsgIndex: currentSession.messages.length,
           dispatchDepth: Number(batch.dispatchDepth) || dispatchDepth,
         });
       }
     }
   }
-  currentGroup.pendingReviews = remainingBatches;
+  currentSession.pendingReviews = remainingBatches;
 
+  currentSession.updatedAt = now;
   currentGroup.updatedAt = now;
   if (state.activeChatType !== 'group' || state.activeGroupId !== currentGroup.id) {
     currentGroup.unreadCount = (currentGroup.unreadCount || 0) + Math.max(1, pushedMsgCount);
@@ -1737,20 +1893,34 @@ async function runAgentReply(
   saveState();
 
   // Enqueue dispatched targets & admin review wakeups BEFORE this task exits
-  // so pendingByGroup never drops to 0 prematurely!
-  const pSet = getPendingSet(currentGroup.id);
+  // so pendingByGroupSession never drops to 0 prematurely!
+  const pSet = getPendingSet(currentGroup.id, currentSession.id);
   for (const target of dispatchedTargets) {
     pSet.add(target.name);
-    enqueueForAgent(currentGroup.id, target.name, () =>
-      runAgentReply(currentGroup.id, target.name, dispatchTargetMsgIndex, dispatchDepth + 1, null),
+    enqueueForAgent(currentGroup.id, currentSession.id, target.name, () =>
+      runAgentReply(
+        currentGroup.id,
+        currentSession.id,
+        target.name,
+        dispatchTargetMsgIndex,
+        dispatchDepth + 1,
+        null,
+      ),
     );
   }
   for (const rw of reviewWakeups) {
     pSet.add(rw.adminName);
-    enqueueForAgent(currentGroup.id, rw.adminName, () =>
-      runAgentReply(currentGroup.id, rw.adminName, rw.targetMsgIndex, rw.dispatchDepth, {
-        assignees: rw.assignees,
-      }),
+    enqueueForAgent(currentGroup.id, currentSession.id, rw.adminName, () =>
+      runAgentReply(
+        currentGroup.id,
+        currentSession.id,
+        rw.adminName,
+        rw.targetMsgIndex,
+        rw.dispatchDepth,
+        {
+          assignees: rw.assignees,
+        },
+      ),
     );
   }
 }
@@ -2347,7 +2517,12 @@ function readFileForPreview(record) {
 }
 
 function summarizeGroup(g) {
-  const lastMsg = g.messages[g.messages.length - 1];
+  const activeSession = getGroupSession(g);
+  const sortedSessions = [...(g.sessions || [])].sort(
+    (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+  );
+  const latestSession = sortedSessions[0] || activeSession;
+  const lastMsg = latestSession?.messages?.[latestSession.messages.length - 1];
   let preview = '';
   if (lastMsg) {
     const hasImages = Array.isArray(lastMsg.images) && lastMsg.images.length > 0;
@@ -2366,12 +2541,13 @@ function summarizeGroup(g) {
       preview = `${lastMsg.sender}: ${body}`;
     }
   }
-  const pending = Array.from(getPendingSet(g.id));
+  const pending = getGroupPendingAgents(g.id);
   return {
     type: 'group',
     id: g.id,
     name: g.name,
     memberCount: g.members.length,
+    sessionCount: (g.sessions || []).length,
     updatedAt: g.updatedAt || g.createdAt,
     unreadCount: g.unreadCount || 0,
     lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
@@ -2529,6 +2705,18 @@ function getPublicState() {
     };
   }
 
+  const activeGroupSession = getGroupSession(activeGroup);
+  const sortedGroupSessions = [...(activeGroup.sessions || [])]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .map((s) => ({
+      id: s.id,
+      title: s.title || '默认会话',
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      messageCount: (s.messages || []).filter((m) => m.role !== 'system').length,
+      pendingAgents: Array.from(getPendingSet(activeGroup.id, s.id)),
+    }));
+
   return {
     activeChatType,
     activeChatId: activeChatType === 'dm' ? activeDmObj.id : activeGroup.id,
@@ -2541,6 +2729,8 @@ function getPublicState() {
       name: activeGroup.name,
       workspaceDir: activeGroup.workspaceDir || '',
       announcement: activeGroup.announcement || '',
+      activeSessionId: activeGroupSession.id,
+      sessions: sortedGroupSessions,
       members: activeGroup.members.map((m) => ({
         name: m.name,
         description: m.description,
@@ -2552,7 +2742,7 @@ function getPublicState() {
         model: m.model || '',
         effort: m.effort || '',
       })),
-      messages: activeGroup.messages.slice(-200),
+      messages: (activeGroupSession.messages || []).slice(-200),
       files: validFiles.map((f) => ({
         id: f.id,
         name: f.name,
@@ -2562,7 +2752,7 @@ function getPublicState() {
         size: f.size,
         uploadedAt: f.uploadedAt,
       })),
-      pendingAgents: Array.from(getPendingSet(activeGroup.id)),
+      pendingAgents: Array.from(getPendingSet(activeGroup.id, activeGroupSession.id)),
     },
     activeDm: activeDmPublic,
     hasAnyPending: hasAnyPending(),
@@ -2722,6 +2912,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           text: { type: 'string' },
           groupId: { type: 'string' },
+          sessionId: { type: 'string' },
           files: {
             type: 'array',
             items: {
@@ -3053,6 +3244,62 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'gc_group_create_session',
+      title: 'Create a new session in a group chat',
+      description: 'Internal app tool to create and switch to a new isolated conversation session inside a group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          title: { type: 'string' },
+        },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_group_select_session',
+      title: 'Select a session in a group chat',
+      description: 'Internal app tool to switch the active session inside a group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          sessionId: { type: 'string' },
+        },
+        required: ['sessionId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_group_delete_session',
+      title: 'Delete a session in a group chat',
+      description: 'Internal app tool to delete a historical session inside a group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          sessionId: { type: 'string' },
+        },
+        required: ['sessionId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_dm_delete_file',
+      title: 'Delete a file from a DM session history',
+      description: 'Internal app tool to remove a file from a DM session history (and unlink if stored inside plugin dm_files).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          fileId: { type: 'string' },
+        },
+        required: ['dmId', 'fileId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ],
 }));
 
@@ -3112,7 +3359,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   if (name === 'gc_delete_group') {
     const groupId = String(args.groupId || '').trim();
     state.groups = state.groups.filter((g) => g.id !== groupId);
-    pendingByGroup.delete(groupId);
+    clearGroupPending(groupId);
     try {
       fs.rmSync(getGroupFilesDir(groupId), { recursive: true, force: true });
       fs.rmSync(getGroupAnnouncementDir(groupId), { recursive: true, force: true });
@@ -3136,6 +3383,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_invite_agent') {
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const agentName = String(args.agentName || '').trim();
     const available = scanCustomAgents();
     const found = available.find((a) => a.name === agentName);
@@ -3151,21 +3399,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         avatarColor: found.avatarColor,
         source: found.source,
         isAdmin: false,
-        seenAdminStatus: null,
-        seenAdminPromptVersion: 0,
-        conversationId: null,
-        fallbackMode: false,
-        seenAnnouncementVersion: -1,
-        // Start from 0 so newly invited agents share the group's concise conversation history
-        lastSeenMsgIndex: 0,
+        model: '',
+        effort: '',
       });
-      group.messages.push({
+      activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
         text: `已邀请 ${found.name} 加入群聊`,
         timestamp: now,
       });
+      activeSession.updatedAt = now;
       group.updatedAt = now;
       saveState();
     }
@@ -3177,26 +3421,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_remove_agent') {
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const agentName = String(args.agentName || '').trim();
     const before = group.members.length;
     group.members = group.members.filter((m) => m.name !== agentName);
     if (group.members.length !== before) {
-      // Clean up any pending assignment-review batches referencing this removed member
-      group.pendingReviews = (group.pendingReviews || [])
-        .filter((b) => b.adminName !== agentName)
-        .map((b) => ({
-          ...b,
-          pendingAssignees: (b.pendingAssignees || []).filter((n) => n !== agentName),
-        }))
-        .filter((b) => b.pendingAssignees.length > 0);
+      // Clean up pending assignment-review batches & memberStates across all sessions
+      for (const s of group.sessions || []) {
+        s.pendingReviews = (s.pendingReviews || [])
+          .filter((b) => b.adminName !== agentName)
+          .map((b) => ({
+            ...b,
+            pendingAssignees: (b.pendingAssignees || []).filter((n) => n !== agentName),
+          }))
+          .filter((b) => b.pendingAssignees.length > 0);
+        if (s.memberStates && agentName in s.memberStates) {
+          delete s.memberStates[agentName];
+        }
+      }
       const now = Date.now();
-      group.messages.push({
+      activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
         text: `${agentName} 已移出群聊`,
         timestamp: now,
       });
+      activeSession.updatedAt = now;
       group.updatedAt = now;
       saveState();
     }
@@ -3208,6 +3459,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_upload_file') {
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const fileName = String(args.fileName || '').trim();
     const summary = String(args.summary || '').trim();
     const base64 = String(args.contentBase64 || '');
@@ -3232,7 +3484,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       size: record.size,
       uploader: record.uploader,
     };
-    group.messages.push({
+    activeSession.messages.push({
       id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
       role: 'user',
       sender: '我',
@@ -3241,6 +3493,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       attachments: isImg ? [] : [metaItem],
       timestamp: now,
     });
+    activeSession.updatedAt = now;
     group.updatedAt = now;
     saveState();
     return {
@@ -3283,6 +3536,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_update_announcement') {
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const nextText = String(args.announcement || '').trim().slice(0, 24000);
     const prevText = (group.announcement || '').trim();
     if (nextText !== prevText) {
@@ -3290,13 +3544,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       group.announcement = nextText;
       group.announcementVersion = (Number(group.announcementVersion) || 0) + 1;
       syncAnnouncementFileToDisk(group);
-      group.messages.push({
+      activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
         text: nextText ? '群公告已更新（所有群成员将按最新项目介绍执行）' : '群公告已清空',
         timestamp: now,
       });
+      activeSession.updatedAt = now;
       group.updatedAt = now;
       saveState();
     }
@@ -3308,6 +3563,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_set_member_admin') {
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const agentName = String(args.agentName || '').trim();
     const nextAdmin = Boolean(args.isAdmin);
     const member = group.members.find((m) => m.name === agentName);
@@ -3318,11 +3574,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const now = Date.now();
       member.isAdmin = nextAdmin;
       if (!nextAdmin) {
-        group.pendingReviews = (group.pendingReviews || []).filter(
-          (b) => b.adminName !== member.name,
-        );
+        for (const s of group.sessions || []) {
+          s.pendingReviews = (s.pendingReviews || []).filter(
+            (b) => b.adminName !== member.name,
+          );
+        }
       }
-      group.messages.push({
+      activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
@@ -3331,6 +3589,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : `已取消 ${member.name} 的群管理员身份`,
         timestamp: now,
       });
+      activeSession.updatedAt = now;
       group.updatedAt = now;
       saveState();
     }
@@ -3342,6 +3601,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'gc_send_message') {
     const group = getGroup(args.groupId);
+    const session = getGroupSession(group, args.sessionId);
     const text = String(args.text || '').trim();
     const rawFiles = Array.isArray(args.files) ? args.files : [];
     if (!text && rawFiles.length === 0) {
@@ -3382,7 +3642,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     const now = Date.now();
-    group.messages.push({
+    session.messages.push({
       id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
       role: 'user',
       sender: '我',
@@ -3391,11 +3651,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       attachments: uploadedAttachments,
       timestamp: now,
     });
+    if (session.title === '默认会话' || session.title === '新会话') {
+      const titleSrc =
+        text ||
+        (uploadedImages.length > 0
+          ? `[图片] ${uploadedImages[0].name}`
+          : uploadedAttachments.length > 0
+            ? `[文件] ${uploadedAttachments[0].name}`
+            : session.title);
+      const cleanTitle = titleSrc.replace(/\s+/g, ' ').trim();
+      session.title = cleanTitle.length > 20 ? cleanTitle.slice(0, 19) + '…' : cleanTitle;
+    }
+    session.updatedAt = now;
     group.updatedAt = now;
     group.unreadCount = 0;
 
     if (group.members.length === 0) {
-      group.messages.push({
+      session.messages.push({
         id: `m_${now + 1}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
@@ -3409,17 +3681,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       };
     }
 
-    const targetMessageIndex = group.messages.length;
+    const targetMessageIndex = session.messages.length;
     saveState();
 
     const mentioned = findMentionedMembers(text, group.members);
     const targets = mentioned.length > 0 ? mentioned : [...group.members];
 
-    const pSet = getPendingSet(group.id);
+    const pSet = getPendingSet(group.id, session.id);
     for (const member of targets) {
       pSet.add(member.name);
-      enqueueForAgent(group.id, member.name, () =>
-        runAgentReply(group.id, member.name, targetMessageIndex),
+      enqueueForAgent(group.id, session.id, member.name, () =>
+        runAgentReply(group.id, session.id, member.name, targetMessageIndex),
       );
     }
 
@@ -3491,13 +3763,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       dm.avatarColor = agentDef.avatarColor || dm.avatarColor;
       dm.source = agentDef.source || dm.source;
 
-      // Check if an existing from_group session for this group can be refreshed or reused
+      // Check if an existing from_group session for this group + group session can be refreshed or reused
+      const groupSession = getGroupSession(group);
       const existingFromGroup = [...(dm.sessions || [])]
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .find((s) => s.mode === 'from_group' && s.sourceGroupId === group.id);
+        .find(
+          (s) =>
+            s.mode === 'from_group' &&
+            s.sourceGroupId === group.id &&
+            (!s.sourceGroupSessionId || s.sourceGroupSessionId === groupSession.id),
+        );
 
       const currentAnnVer = Number(group.announcementVersion) || 0;
-      const currentMsgCount = (group.messages || []).length;
+      const currentMsgCount = (groupSession.messages || []).length;
 
       if (
         existingFromGroup &&
@@ -3506,6 +3784,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       ) {
         // Refresh empty from_group session with latest group snapshot
         existingFromGroup.sourceGroupName = group.name || '群聊';
+        existingFromGroup.sourceGroupSessionId = groupSession.id;
         existingFromGroup.workspaceDir = (group.workspaceDir || '').trim();
         if (memberFallback) {
           existingFromGroup.model = (memberFallback.model || '').trim();
@@ -3514,13 +3793,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         existingFromGroup.sourceGroupMsgCount = currentMsgCount;
         existingFromGroup.sourceGroupAnnVer = currentAnnVer;
         existingFromGroup.seededAnnouncement = (group.announcement || '').trim();
-        existingFromGroup.seededGroupTranscript = formatGroupHistoryForDm(group);
+        existingFromGroup.seededGroupTranscript = formatGroupHistoryForDm(group, groupSession);
         existingFromGroup.seededGroupFilesNote = formatGroupFilesNoteForDm(group);
         existingFromGroup.title = `来自「${existingFromGroup.sourceGroupName}」`;
         existingFromGroup.updatedAt = now;
         targetSession = existingFromGroup;
       } else if (
         existingFromGroup &&
+        existingFromGroup.sourceGroupSessionId === groupSession.id &&
         existingFromGroup.sourceGroupMsgCount === currentMsgCount &&
         existingFromGroup.sourceGroupAnnVer === currentAnnVer &&
         (existingFromGroup.workspaceDir || '') === (group.workspaceDir || '')
@@ -3796,10 +4076,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
     const prev = (group.workspaceDir || '').trim();
     if (validated !== prev) {
       group.workspaceDir = validated;
-      group.messages.push({
+      activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
         role: 'system',
         sender: 'system',
@@ -3808,6 +4089,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           : '已清空群工作区（恢复默认工作区）',
         timestamp: now,
       });
+      activeSession.updatedAt = now;
       group.updatedAt = now;
       saveState();
     }
@@ -3921,7 +4203,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const record = (group.files || []).find((f) => f.id === fileId);
     if (!record) throw new Error('群文件不存在。');
     record.summary = nextSummary;
-    syncMessagesSummary(group.messages);
+    for (const s of group.sessions || []) {
+      syncMessagesSummary(s.messages);
+    }
     saveState();
     return {
       content: [{ type: 'text', text: `Updated summary for ${record.name}` }],
@@ -3984,6 +4268,82 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           text: `Updated ${member.name} model=${nextModel || 'default'}, effort=${nextEffort || 'default'}`,
         },
       ],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_group_create_session') {
+    const group = getGroup(args.groupId);
+    const rawTitle = String(args.title || '').trim();
+    const session = makeNewGroupSession(rawTitle || '新会话');
+    group.sessions.unshift(session);
+    group.activeSessionId = session.id;
+    group.updatedAt = session.createdAt;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Created group session ${session.title}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_group_select_session') {
+    const group = getGroup(args.groupId);
+    const sessionId = String(args.sessionId || '').trim();
+    const found = (group.sessions || []).find((s) => s.id === sessionId);
+    if (found) {
+      group.activeSessionId = found.id;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'OK' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_group_delete_session') {
+    const group = getGroup(args.groupId);
+    const sessionId = String(args.sessionId || '').trim();
+    group.sessions = (group.sessions || []).filter((s) => s.id !== sessionId);
+    clearGroupSessionPending(group.id, sessionId);
+    if (group.sessions.length === 0) {
+      const fresh = makeNewGroupSession('默认会话');
+      group.sessions.push(fresh);
+      group.activeSessionId = fresh.id;
+    } else if (group.activeSessionId === sessionId) {
+      const sorted = [...group.sessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      group.activeSessionId = sorted[0].id;
+    }
+    saveState();
+    return {
+      content: [{ type: 'text', text: 'Deleted group session' }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_dm_delete_file') {
+    const dm = getDm(args.dmId);
+    if (!dm) throw new Error('Direct chat not found.');
+    const session = getDmSession(dm, args.sessionId);
+    const fileId = String(args.fileId || '').trim();
+    const record = (session.files || []).find((f) => f.id === fileId);
+    if (record) {
+      // Only delete from disk if the file is managed inside plugin dm_files directory
+      try {
+        if (record.path && fs.existsSync(record.path)) {
+          const dmRootKey = normalizePathKey(dmFilesRootDir) + path.sep;
+          const fileKey = normalizePathKey(record.path);
+          if (fileKey.startsWith(dmRootKey)) {
+            fs.unlinkSync(record.path);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      session.files = (session.files || []).filter((f) => f.id !== fileId);
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: 'Deleted DM file' }],
       structuredContent: getPublicState(),
     };
   }

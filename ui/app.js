@@ -23,6 +23,8 @@ const uiState = {
     name: 'Agent 群聊',
     workspaceDir: '',
     announcement: '',
+    activeSessionId: '',
+    sessions: [],
     members: [],
     messages: [],
     files: [],
@@ -306,7 +308,7 @@ function getActiveViewKey() {
   if (uiState.activeChatType === 'dm') {
     return `dm:${uiState.activeDmId}:${uiState.activeDm?.activeSessionId || ''}`;
   }
-  return `group:${uiState.activeGroupId}`;
+  return `group:${uiState.activeGroupId}:${uiState.activeGroup.activeSessionId || ''}`;
 }
 
 function updateState(next) {
@@ -333,6 +335,8 @@ function updateState(next) {
       name: next.activeGroup.name || 'Agent 群聊',
       workspaceDir: typeof next.activeGroup.workspaceDir === 'string' ? next.activeGroup.workspaceDir : '',
       announcement: typeof next.activeGroup.announcement === 'string' ? next.activeGroup.announcement : '',
+      activeSessionId: next.activeGroup.activeSessionId || '',
+      sessions: Array.isArray(next.activeGroup.sessions) ? next.activeGroup.sessions : [],
       members: Array.isArray(next.activeGroup.members) ? next.activeGroup.members : [],
       messages: Array.isArray(next.activeGroup.messages) ? next.activeGroup.messages : [],
       files: Array.isArray(next.activeGroup.files) ? next.activeGroup.files : [],
@@ -507,6 +511,51 @@ async function deleteGroup(groupId) {
     const res = await app.callServerTool({
       name: 'gc_delete_group',
       arguments: { groupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function createGroupSession() {
+  if (!uiState.activeGroupId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_group_create_session',
+      arguments: { groupId: uiState.activeGroupId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function selectGroupSession(sessionId) {
+  if (!uiState.activeGroupId || !sessionId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_group_select_session',
+      arguments: { groupId: uiState.activeGroupId, sessionId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteGroupSession(sessionId) {
+  if (!uiState.activeGroupId || !sessionId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_group_delete_session',
+      arguments: { groupId: uiState.activeGroupId, sessionId },
     });
     if (res?.structuredContent) {
       updateState(res.structuredContent);
@@ -788,6 +837,25 @@ async function deleteDmSession(sessionId) {
     const res = await app.callServerTool({
       name: 'gc_dm_delete_session',
       arguments: { dmId: uiState.activeDmId, sessionId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function deleteDmFile(fileId) {
+  if (!uiState.activeDmId || !uiState.activeDm?.activeSessionId || !fileId) return;
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_dm_delete_file',
+      arguments: {
+        dmId: uiState.activeDmId,
+        sessionId: uiState.activeDm.activeSessionId,
+        fileId,
+      },
     });
     if (res?.structuredContent) {
       updateState(res.structuredContent);
@@ -1096,6 +1164,7 @@ async function sendMessage() {
         arguments: {
           text,
           groupId: uiState.activeGroupId,
+          sessionId: uiState.activeGroup.activeSessionId || '',
           files: filesPayload,
         },
       });
@@ -1413,6 +1482,14 @@ function mountShell() {
                 </div>
               </div>
               <div class="wx-divider"></div>
+              <div class="wx-sessions-section">
+                <div class="wx-files-header">
+                  <span class="wx-section-title" id="wx-group-sessions-title">会话 (1)</span>
+                  <button class="wx-upload-link" id="wx-group-new-session-btn" type="button">+ 新建</button>
+                </div>
+                <div class="wx-sessions-list" id="wx-group-sessions-list"></div>
+              </div>
+              <div class="wx-divider"></div>
               <div class="wx-files-section">
                 <div class="wx-files-header">
                   <span class="wx-section-title" id="wx-files-title">群文件 (0)</span>
@@ -1518,6 +1595,10 @@ function mountShell() {
     uiState.modal = 'add_friend';
     renderModal();
     await refreshState();
+  });
+
+  document.getElementById('wx-group-new-session-btn').addEventListener('click', () => {
+    createGroupSession();
   });
 
   document.getElementById('wx-dm-new-session-btn').addEventListener('click', () => {
@@ -1915,6 +1996,48 @@ function renderRightSidebar() {
     }
   }
 
+  // Render Group Sessions
+  const groupSessionsTitle = document.getElementById('wx-group-sessions-title');
+  const groupSessionsList = document.getElementById('wx-group-sessions-list');
+  if (groupSessionsTitle && groupSessionsList) {
+    const gSessions = uiState.activeGroup.sessions || [];
+    groupSessionsTitle.textContent = `会话 (${gSessions.length})`;
+    groupSessionsList.innerHTML = '';
+
+    for (const s of gSessions) {
+      const isActive = s.id === uiState.activeGroup.activeSessionId;
+      const item = document.createElement('div');
+      item.className = `wx-session-item${isActive ? ' active' : ''}`;
+      item.title = s.title || '默认会话';
+      const isPending = Array.isArray(s.pendingAgents) && s.pendingAgents.length > 0;
+      const metaRight = isPending
+        ? `<span class="typing">${escapeHtml(s.pendingAgents.join('、'))} 正在输入…</span>`
+        : `<span>${s.messageCount || 0} 条消息</span>`;
+      item.innerHTML = `
+        <div class="wx-session-top">
+          <div class="wx-session-title">${escapeHtml(s.title || '默认会话')}</div>
+        </div>
+        <div class="wx-session-meta">
+          <span>${escapeHtml(formatListTime(s.updatedAt))}</span>
+          <span>·</span>
+          ${metaRight}
+        </div>
+        <button class="wx-session-del" type="button" title="删除会话">&times;</button>
+      `;
+      item.addEventListener('click', (e) => {
+        if (e.target.closest('.wx-session-del')) return;
+        if (s.id !== uiState.activeGroup.activeSessionId) {
+          selectGroupSession(s.id);
+        }
+      });
+      item.querySelector('.wx-session-del').addEventListener('click', (e) => {
+        e.stopPropagation();
+        deleteGroupSession(s.id);
+      });
+      groupSessionsList.appendChild(item);
+    }
+  }
+
   // Render Group Files
   const files = uiState.activeGroup.files || [];
   filesTitle.textContent = `群文件 (${files.length})`;
@@ -2064,6 +2187,7 @@ function renderDmRightSidebar() {
       </div>
       <div class="wx-file-actions">
         <button class="wx-file-reveal" type="button" title="在资源管理器中打开">${folderSvg}</button>
+        <button class="wx-file-del" type="button" title="删除历史文件">&times;</button>
       </div>
     `;
     item.addEventListener('click', (e) => {
@@ -2073,6 +2197,10 @@ function renderDmRightSidebar() {
     item.querySelector('.wx-file-reveal').addEventListener('click', (e) => {
       e.stopPropagation();
       revealFile('dm', f.id, false);
+    });
+    item.querySelector('.wx-file-del').addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteDmFile(f.id);
     });
     filesList.appendChild(item);
   }

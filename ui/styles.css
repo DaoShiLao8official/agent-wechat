@@ -1570,15 +1570,17 @@ body,
   position: absolute;
   top: 5px;
   right: 5px;
-  display: none;
+  display: inline-flex;
   align-items: center;
   gap: 2px;
   background: var(--bg-file-card);
   border-radius: 4px;
+  opacity: 0.52;
+  transition: opacity 0.12s ease;
 }
 
 .wx-file-item:hover .wx-file-actions {
-  display: inline-flex;
+  opacity: 1;
 }
 
 .wx-file-reveal,
@@ -1739,14 +1741,16 @@ body,
   color: var(--text-muted);
   font-size: 13px;
   line-height: 1;
-  display: none;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  opacity: 0.52;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
 }
 
 .wx-session-item:hover .wx-session-del {
-  display: inline-flex;
+  opacity: 1;
 }
 
 .wx-session-del:hover {
