@@ -706,6 +706,53 @@ body,
   padding: 0;
 }
 
+/* KaTeX LaTeX Math Rendering & Selection */
+.wx-math-inline {
+  display: inline-block;
+  vertical-align: baseline;
+  white-space: normal;
+  padding: 0 1px;
+  border-radius: 3px;
+  user-select: text;
+}
+
+.wx-math-inline .katex {
+  font-size: 1.06em;
+}
+
+.wx-math-block {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 4px 0;
+  padding: 2px 2px;
+  white-space: normal;
+  border-radius: 4px;
+  user-select: text;
+}
+
+.wx-math-block .katex-display {
+  margin: 0.35em 0;
+}
+
+.wx-math-block .katex {
+  font-size: 1.08em;
+}
+
+.wx-math-inline .katex-mathml,
+.wx-math-block .katex-mathml {
+  user-select: none;
+}
+
+.wx-math-block::-webkit-scrollbar {
+  height: 5px;
+}
+
+.wx-math-block::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.25);
+  border-radius: 3px;
+}
+
 /* WeChat-style Inline Image inside Chat */
 .wx-chat-image-btn {
   display: inline-block;

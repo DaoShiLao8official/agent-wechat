@@ -12,6 +12,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "latest",
-    "esbuild": "^0.25.0"
+    "esbuild": "^0.25.0",
+    "katex": "^0.19.1"
   }
 }

@@ -19,7 +19,20 @@ const jsResult = await esbuild.build({
 });
 
 const jsCode = jsResult.outputFiles[0].text;
-const cssCode = fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8');
+
+// Inline KaTeX CSS with base64 woff2 fonts so the single-file MCP App works 100% offline under strict CSP
+const katexDistDir = path.join(__dirname, '..', 'node_modules', 'katex', 'dist');
+let katexCss = fs.readFileSync(path.join(katexDistDir, 'katex.min.css'), 'utf8');
+katexCss = katexCss.replace(
+  /src:url\(fonts\/([^)]+\.woff2)\)\s*format\("woff2"\)(?:,url\(fonts\/[^)]+\)\s*format\("[^"]+"\))*/g,
+  (_, fontFile) => {
+    const fontPath = path.join(katexDistDir, 'fonts', fontFile);
+    const b64 = fs.readFileSync(fontPath).toString('base64');
+    return `src:url(data:font/woff2;base64,${b64}) format("woff2")`;
+  },
+);
+
+const cssCode = `${katexCss}\n${fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf8')}`;
 
 const html = `<!doctype html>
 <html lang="zh-CN">

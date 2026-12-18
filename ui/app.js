@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import katex from 'katex';
 
 const app = new App({ name: 'Agent Group Chat', version: '0.4.0' }, {});
 
@@ -83,20 +84,139 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function renderLatexHtml(rawLatex, displayMode) {
+  const expr = String(rawLatex || '').trim();
+  if (!expr) return '';
+  try {
+    const rendered = katex.renderToString(expr, {
+      displayMode,
+      throwOnError: false,
+      strict: false,
+      trust: false,
+    });
+    if (displayMode) {
+      return `<div class="wx-math-block" data-latex="${escapeHtml(expr)}" data-display="1">${rendered}</div>`;
+    }
+    return `<span class="wx-math-inline" data-latex="${escapeHtml(expr)}" data-display="0">${rendered}</span>`;
+  } catch {
+    return escapeHtml(displayMode ? `$$${expr}$$` : `$${expr}$`);
+  }
+}
+
 function formatMessageHtml(text) {
-  const escaped = escapeHtml(text || '');
-  const blocks = [];
-  const withCodeBlocks = escaped.replace(/```[\w-]*\n?([\s\S]*?)```/g, (_, code) => {
-    const idx = blocks.length;
-    blocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
-    return `@@BLOCK_${idx}@@`;
-  });
-  let formatted = withCodeBlocks
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  const raw = String(text || '');
+  const tokens = [];
+  const pushToken = (html, isBlock = false) => {
+    const idx = tokens.length;
+    tokens.push({ html, isBlock });
+    return `@@TOKEN_${idx}@@`;
+  };
+
+  // 1. Protect fenced code blocks first
+  let work = raw.replace(/```[\w-]*\n?([\s\S]*?)```/g, (_, code) =>
+    pushToken(`<pre><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`, true),
+  );
+
+  // 2. Protect inline code
+  work = work.replace(/`([^`\n]+)`/g, (_, code) =>
+    pushToken(`<code>${escapeHtml(code)}</code>`, false),
+  );
+
+  // 3. Extract display math: $$...$$ and \[...\]
+  work = work.replace(/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$/g, (_, expr) =>
+    pushToken(renderLatexHtml(expr, true), true),
+  );
+  work = work.replace(/\\\[([\s\S]+?)\\\]/g, (_, expr) =>
+    pushToken(renderLatexHtml(expr, true), true),
+  );
+
+  // 4. Extract inline math: \(...\) and $...$
+  work = work.replace(/\\\(([\s\S]+?)\\\)/g, (_, expr) =>
+    pushToken(renderLatexHtml(expr, false), false),
+  );
+  work = work.replace(
+    /(?<!\\)\$(?!\$)(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)(?<!\\)\$(?!\d)/g,
+    (_, expr) => pushToken(renderLatexHtml(expr, false), false),
+  );
+
+  // 5. Escape remaining prose, unescape literal \$, apply bold formatting
+  let formatted = escapeHtml(work)
+    .replace(/\\\$/g, '$')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  formatted = formatted.replace(/@@BLOCK_(\d+)@@/g, (_, i) => blocks[Number(i)] || '');
+
+  // Trim single blank line directly adjacent to display math / code blocks to avoid extra vertical whitespace in pre-wrap
+  formatted = formatted.replace(/\n?(@@TOKEN_(\d+)@@)\n?/g, (full, tok, idxStr) => {
+    const item = tokens[Number(idxStr)];
+    return item && item.isBlock ? tok : full;
+  });
+
+  // 6. Restore all placeholders
+  formatted = formatted.replace(/@@TOKEN_(\d+)@@/g, (_, i) => tokens[Number(i)]?.html || '');
   return formatted;
 }
+
+function findMathElement(node) {
+  if (!node) return null;
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  return el ? el.closest('.wx-math-inline, .wx-math-block') : null;
+}
+
+function extractSelectionTextWithLatex(selection) {
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
+  const range = selection.getRangeAt(0);
+  const startMath = findMathElement(range.startContainer);
+  const endMath = findMathElement(range.endContainer);
+
+  // Case 1: Selection stays inside a single formula -> copy its exact LaTeX source
+  if (startMath && startMath === endMath) {
+    const latex = startMath.getAttribute('data-latex') || '';
+    const isDisplay = startMath.getAttribute('data-display') === '1';
+    return isDisplay ? `$$${latex}$$` : `$${latex}$`;
+  }
+
+  // Case 2: Selection spans prose and/or multiple formulas
+  const expanded = range.cloneRange();
+  if (startMath) {
+    try {
+      expanded.setStartBefore(startMath);
+    } catch {
+      // ignore
+    }
+  }
+  if (endMath) {
+    try {
+      expanded.setEndAfter(endMath);
+    } catch {
+      // ignore
+    }
+  }
+
+  const fragment = expanded.cloneContents();
+  const mathEls = fragment.querySelectorAll('.wx-math-inline, .wx-math-block');
+  if (mathEls.length === 0) return null;
+
+  mathEls.forEach((el) => {
+    const latex = el.getAttribute('data-latex') || '';
+    const isDisplay = el.getAttribute('data-display') === '1';
+    const text = isDisplay ? `\n$$${latex}$$\n` : `$${latex}$`;
+    el.replaceWith(document.createTextNode(text));
+  });
+
+  const container = document.createElement('div');
+  container.appendChild(fragment);
+  return container.textContent.replace(/\n{3,}/g, '\n\n');
+}
+
+document.addEventListener('copy', (e) => {
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'TEXTAREA' || activeTag === 'INPUT') return;
+  const sel = window.getSelection();
+  const latexText = extractSelectionTextWithLatex(sel);
+  if (latexText !== null && e.clipboardData) {
+    e.clipboardData.setData('text/plain', latexText);
+    e.preventDefault();
+  }
+});
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
