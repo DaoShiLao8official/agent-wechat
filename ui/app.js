@@ -22,6 +22,7 @@ const uiState = {
     id: '',
     name: 'Agent 群聊',
     workspaceDir: '',
+    unrestrictedMode: false,
     announcement: '',
     activeSessionId: '',
     sessions: [],
@@ -29,6 +30,8 @@ const uiState = {
     messages: [],
     files: [],
     pendingAgents: [],
+    pendingActivities: [],
+    pendingPermissions: [],
   },
   activeDm: null,
   hasAnyPending: false,
@@ -50,7 +53,9 @@ const uiState = {
   defaultEfforts: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   modelsLoaded: false,
   modelsLoading: false,
+  modelsUpdatedAt: 0,
   cardSavedMsg: '',
+  cardErrorMsg: '',
   editingAvatar: false,
   avatarSaving: false,
   agentsDir: '',
@@ -64,8 +69,12 @@ const uiState = {
   mentionQuery: '',
   mentionActiveIdx: 0,
   mentionCandidates: [],
-  modal: null, // null | 'invite' | 'add_friend' | 'agent_card' | 'create_group' | 'upload_file' | 'preview_file' | 'edit_announcement' | 'edit_workspace'
+  modal: null, // null | 'invite' | 'add_friend' | 'agent_card' | 'create_group' | 'rename_group' | 'questionnaire' | 'upload_file' | 'preview_file' | 'edit_announcement' | 'edit_workspace'
   workspaceModalScope: 'group', // 'group' | 'dm'
+  renameGroupId: '',
+  activeQuestionnaire: null, // { scope, messageId, questionnaireId }
+  questionnaireDraft: null, // { messageId, answers: [{ selected: string[], useCustom: boolean, customText: string }] }
+  permissionSubmittingIds: {},
   cardAgentName: '',
   previewFile: null,
   previewFileScope: 'group',
@@ -73,6 +82,7 @@ const uiState = {
   editingFileSummary: false,
   previewLoading: false,
   previewError: '',
+  previewPendingImage: null,
   uploading: false,
   sending: false,
   pendingAttachments: [], // [{ id, fileName, size, isImage, previewDataUrl, contentBase64 }]
@@ -349,6 +359,7 @@ function updateState(next) {
       id: next.activeGroup.id || uiState.activeGroupId,
       name: next.activeGroup.name || 'Agent 群聊',
       workspaceDir: typeof next.activeGroup.workspaceDir === 'string' ? next.activeGroup.workspaceDir : '',
+      unrestrictedMode: Boolean(next.activeGroup.unrestrictedMode),
       announcement: typeof next.activeGroup.announcement === 'string' ? next.activeGroup.announcement : '',
       activeSessionId: next.activeGroup.activeSessionId || '',
       sessions: Array.isArray(next.activeGroup.sessions) ? next.activeGroup.sessions : [],
@@ -357,6 +368,12 @@ function updateState(next) {
       files: Array.isArray(next.activeGroup.files) ? next.activeGroup.files : [],
       pendingAgents: Array.isArray(next.activeGroup.pendingAgents)
         ? next.activeGroup.pendingAgents
+        : [],
+      pendingActivities: Array.isArray(next.activeGroup.pendingActivities)
+        ? next.activeGroup.pendingActivities
+        : [],
+      pendingPermissions: Array.isArray(next.activeGroup.pendingPermissions)
+        ? next.activeGroup.pendingPermissions
         : [],
     };
   }
@@ -368,9 +385,18 @@ function updateState(next) {
   uiState.hasAnyPending = Boolean(
     next.hasAnyPending ||
       uiState.activeGroup.pendingAgents.length > 0 ||
-      uiState.activeDm?.activeSession?.isPending,
+      uiState.activeGroup.pendingPermissions.length > 0 ||
+      uiState.activeDm?.activeSession?.isPending ||
+      (uiState.activeDm?.activeSession?.pendingPermissions || []).length > 0,
   );
   if (Array.isArray(next.availableAgents)) uiState.availableAgents = next.availableAgents;
+  if (Array.isArray(next.availableModels)) {
+    uiState.availableModels = next.availableModels;
+    uiState.modelsLoaded = true;
+  }
+  if (typeof next.modelsUpdatedAt === 'number') {
+    uiState.modelsUpdatedAt = next.modelsUpdatedAt;
+  }
   if (next.agentAvatars && typeof next.agentAvatars === 'object') {
     uiState.agentAvatars = next.agentAvatars;
   }
@@ -445,6 +471,136 @@ async function createGroup(name, workspaceDir = '') {
       uiState.leftOpen = false;
       renderLeftPane();
     }
+  }
+}
+
+async function renameGroup(groupId, name) {
+  const res = await app.callServerTool({
+    name: 'gc_rename_group',
+    arguments: { groupId: groupId || uiState.activeGroupId, name },
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '修改群名称失败');
+  }
+  if (res?.structuredContent) {
+    uiState.modal = null;
+    uiState.renameGroupId = '';
+    updateState(res.structuredContent);
+  }
+}
+
+function openRenameGroupModal(groupId = uiState.activeGroupId) {
+  const targetId = groupId || uiState.activeGroupId;
+  if (!targetId) return;
+  uiState.renameGroupId = targetId;
+  uiState.modal = 'rename_group';
+  renderModal();
+}
+
+function findQuestionnaireByRef(ref) {
+  if (!ref || !ref.messageId) return null;
+  const msgs =
+    ref.scope === 'dm'
+      ? uiState.activeDm?.activeSession?.messages || []
+      : uiState.activeGroup?.messages || [];
+  const msg = msgs.find(
+    (m) =>
+      m.id === ref.messageId &&
+      m.questionnaire &&
+      (!ref.questionnaireId || m.questionnaire.id === ref.questionnaireId),
+  );
+  return msg?.questionnaire || null;
+}
+
+function openQuestionnaireModal(scope, messageId, questionnaireId) {
+  const ref = { scope, messageId, questionnaireId };
+  const q = findQuestionnaireByRef(ref);
+  if (!q) return;
+  uiState.activeQuestionnaire = ref;
+  uiState.questionnaireDraft = {
+    messageId,
+    answers: (q.questions || []).map(() => ({
+      selected: [],
+      useCustom: false,
+      customText: '',
+    })),
+  };
+  uiState.modal = 'questionnaire';
+  renderModal();
+}
+
+async function submitQuestionnaire({ scope, messageId, questionnaireId, answers, skipped = false }) {
+  const args =
+    scope === 'dm'
+      ? {
+          scope: 'dm',
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          messageId,
+          questionnaireId,
+          answers,
+          skipped,
+        }
+      : {
+          scope: 'group',
+          groupId: uiState.activeGroupId,
+          sessionId: uiState.activeGroup?.activeSessionId || '',
+          messageId,
+          questionnaireId,
+          answers,
+          skipped,
+        };
+  const res = await app.callServerTool({
+    name: 'gc_submit_questionnaire',
+    arguments: args,
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '提交问卷失败');
+  }
+  uiState.modal = null;
+  uiState.activeQuestionnaire = null;
+  uiState.questionnaireDraft = null;
+  if (res?.structuredContent) {
+    updateState(res.structuredContent);
+    scrollToBottom();
+  }
+}
+
+async function respondPermission(permId, optionId) {
+  if (!permId || !optionId) return;
+  uiState.permissionSubmittingIds[permId] = true;
+  renderPermissionBar();
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_respond_permission',
+      arguments: { permId, optionId },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch (err) {
+    setComposerError(`权限响应失败：${err?.message || '未知错误'}`);
+  } finally {
+    delete uiState.permissionSubmittingIds[permId];
+    renderPermissionBar();
+  }
+}
+
+async function setUnrestrictedMode(scope, enabled) {
+  try {
+    const args =
+      scope === 'dm'
+        ? { scope: 'dm', dmId: uiState.activeDmId, enabled: Boolean(enabled) }
+        : { scope: 'group', groupId: uiState.activeGroupId, enabled: Boolean(enabled) };
+    const res = await app.callServerTool({
+      name: 'gc_set_unrestricted_mode',
+      arguments: args,
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch (err) {
+    setComposerError(`切换无限制模式失败：${err?.message || '未知错误'}`);
   }
 }
 
@@ -964,24 +1120,49 @@ const EFFORT_LABELS = {
   max: 'Max（最高）',
 };
 
-async function ensureModelsLoaded(forceRefresh = false) {
-  if (!forceRefresh && (uiState.modelsLoaded || uiState.modelsLoading)) return;
+function formatModelsUpdatedAt(ts) {
+  if (!ts || !Number.isFinite(ts)) return '';
+  try {
+    const d = new Date(ts);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return '';
+  }
+}
+
+async function refreshModelsList() {
+  if (uiState.modelsLoading) return;
   uiState.modelsLoading = true;
+  uiState.cardErrorMsg = '';
+  uiState.cardSavedMsg = '正在拉取最新模型列表…';
   if (uiState.modal === 'agent_card') renderModal();
   try {
     const res = await app.callServerTool({
       name: 'gc_list_models',
-      arguments: { forceRefresh },
+      arguments: { forceRefresh: true },
     });
-    if (Array.isArray(res?.structuredContent?.models)) {
-      uiState.availableModels = res.structuredContent.models;
+    const sc = res?.structuredContent;
+    if (Array.isArray(sc?.models)) {
+      uiState.availableModels = sc.models;
       uiState.modelsLoaded = true;
     }
-    if (Array.isArray(res?.structuredContent?.defaultEfforts)) {
-      uiState.defaultEfforts = res.structuredContent.defaultEfforts;
+    if (Array.isArray(sc?.defaultEfforts)) {
+      uiState.defaultEfforts = sc.defaultEfforts;
     }
-  } catch {
-    // ignore transient model list fetch errors
+    if (typeof sc?.updatedAt === 'number') {
+      uiState.modelsUpdatedAt = sc.updatedAt;
+    }
+    if (sc?.refreshFailed) {
+      uiState.cardSavedMsg = '';
+      uiState.cardErrorMsg = `刷新模型列表失败（已保留上次缓存）：${sc.error || '未知错误'}`;
+    } else {
+      uiState.cardErrorMsg = '';
+      uiState.cardSavedMsg = `已刷新模型列表（共 ${uiState.availableModels.length} 个）`;
+    }
+  } catch (err) {
+    uiState.cardSavedMsg = '';
+    uiState.cardErrorMsg = `刷新模型列表失败（已保留上次缓存）：${err?.message || '未知错误'}`;
   } finally {
     uiState.modelsLoading = false;
     if (uiState.modal === 'agent_card') renderModal();
@@ -1113,11 +1294,11 @@ async function saveAgentAvatar(agentName, payload = {}) {
 function openAgentCard(agentName) {
   uiState.cardAgentName = agentName;
   uiState.cardSavedMsg = '';
+  uiState.cardErrorMsg = '';
   uiState.editingAvatar = false;
   uiState.avatarSaving = false;
   uiState.modal = 'agent_card';
   renderModal();
-  ensureModelsLoaded(false);
 }
 
 function isImageFileName(fileName) {
@@ -1140,6 +1321,13 @@ function setComposerError(msg) {
   if (errEl) errEl.textContent = uiState.composerError;
 }
 
+function openPendingImagePreview(item) {
+  if (!item?.isImage || !item.previewDataUrl) return;
+  uiState.previewPendingImage = item;
+  uiState.modal = 'preview_pending_image';
+  renderModal();
+}
+
 function renderComposerAttachments() {
   const tray = document.getElementById('wx-composer-attachments');
   if (!tray) return;
@@ -1151,12 +1339,16 @@ function renderComposerAttachments() {
     if (item.isImage && item.previewDataUrl) {
       const chip = document.createElement('div');
       chip.className = 'wx-pending-img-chip';
-      chip.title = `${item.fileName} (${formatBytes(item.size)})`;
+      chip.title = `${item.fileName} (${formatBytes(item.size)}) · 点击预览`;
       chip.innerHTML = `
         <img src="${item.previewDataUrl}" alt="${escapeHtml(item.fileName)}" />
         <button class="wx-pending-remove" type="button" title="移除">&times;</button>
       `;
-      chip.querySelector('.wx-pending-remove').addEventListener('click', () => {
+      chip.addEventListener('click', () => {
+        openPendingImagePreview(item);
+      });
+      chip.querySelector('.wx-pending-remove').addEventListener('click', (e) => {
+        e.stopPropagation();
         uiState.pendingAttachments = uiState.pendingAttachments.filter((a) => a.id !== item.id);
         renderComposerAttachments();
         syncSendButtonState();
@@ -1430,16 +1622,82 @@ function closeAvatarContextMenu() {
   menu.innerHTML = '';
 }
 
+function isAgentWorking(agentName) {
+  if (!agentName) return false;
+  if (uiState.activeChatType === 'dm') {
+    return Boolean(
+      uiState.activeDm &&
+        uiState.activeDm.agentName === agentName &&
+        uiState.activeDm.activeSession?.isPending,
+    );
+  }
+  return Boolean((uiState.activeGroup?.pendingAgents || []).includes(agentName));
+}
+
+async function stopAgentWork(agentName) {
+  if (!agentName) return;
+  try {
+    const args =
+      uiState.activeChatType === 'dm'
+        ? {
+            scope: 'dm',
+            dmId: uiState.activeDmId,
+            sessionId: uiState.activeDm?.activeSessionId || '',
+          }
+        : {
+            scope: 'group',
+            groupId: uiState.activeGroupId,
+            sessionId: uiState.activeGroup?.activeSessionId || '',
+            agentName,
+          };
+    const res = await app.callServerTool({
+      name: 'gc_stop_agent',
+      arguments: args,
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+    setTimeout(() => refreshState(), 250);
+  } catch (err) {
+    setComposerError(`终止失败：${err?.message || '未知错误'}`);
+  }
+}
+
 function openAvatarContextMenu(agentName, clientX, clientY) {
   const menu = document.getElementById('wx-avatar-context-menu');
-  if (!menu || !agentName || uiState.activeChatType !== 'group') return;
+  if (!menu || !agentName) return;
 
-  menu.innerHTML = `<button class="wx-context-menu-item" type="button">@ ${escapeHtml(agentName)}</button>`;
-  menu.querySelector('.wx-context-menu-item').addEventListener('click', (e) => {
-    e.stopPropagation();
-    closeAvatarContextMenu();
-    insertMention(agentName);
-  });
+  const isGroup = uiState.activeChatType === 'group';
+  const working = isAgentWorking(agentName);
+  if (!isGroup && !working) return;
+
+  menu.innerHTML = '';
+
+  if (isGroup) {
+    const mentionBtn = document.createElement('button');
+    mentionBtn.className = 'wx-context-menu-item';
+    mentionBtn.type = 'button';
+    mentionBtn.textContent = `@ ${agentName}`;
+    mentionBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeAvatarContextMenu();
+      insertMention(agentName);
+    });
+    menu.appendChild(mentionBtn);
+  }
+
+  if (working) {
+    const stopBtn = document.createElement('button');
+    stopBtn.className = 'wx-context-menu-item danger';
+    stopBtn.type = 'button';
+    stopBtn.textContent = '终止工作';
+    stopBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeAvatarContextMenu();
+      stopAgentWork(agentName);
+    });
+    menu.appendChild(stopBtn);
+  }
 
   menu.style.left = '0px';
   menu.style.top = '0px';
@@ -1538,7 +1796,15 @@ function mountShell() {
                 <path d="M9 4v16"></path>
               </svg>
             </button>
-            <div class="wx-title" id="wx-title">Agent 群聊 (1)</div>
+            <div class="wx-title-wrap editable" id="wx-title-wrap" title="点击修改群名称">
+              <div class="wx-title" id="wx-title">Agent 群聊 (1)</div>
+              <button class="wx-title-edit-btn" id="wx-title-edit-btn" type="button" title="修改群名称" aria-label="修改群名称">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 20h9"></path>
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path>
+                </svg>
+              </button>
+            </div>
             <span class="wx-topbar-badge" id="wx-topbar-badge" style="display:none"></span>
           </div>
           <button class="wx-icon-btn" id="toggle-right-btn" type="button" title="群成员与群文件">···</button>
@@ -1547,6 +1813,7 @@ function mountShell() {
         <div class="wx-workspace">
           <section class="wx-chat-col">
             <main class="wx-message-list" id="message-list"></main>
+            <div class="wx-permission-bar" id="permission-bar"></div>
             <div class="wx-typing" id="typing-bar"></div>
             <footer class="wx-composer" id="wx-composer">
               <div class="wx-mention-popup" id="wx-mention-popup"></div>
@@ -1583,6 +1850,14 @@ function mountShell() {
             <div id="wx-sidebar-group" style="display:flex;flex-direction:column;gap:16px;">
               <div class="wx-member-grid" id="wx-member-grid"></div>
               <div class="wx-divider"></div>
+              <div class="wx-announcement-box" id="wx-group-name-box" title="点击修改群名称">
+                <div class="wx-section-title">群聊名称</div>
+                <div class="wx-announcement-row">
+                  <div class="wx-group-name-preview" id="wx-group-name-preview">Agent 群聊</div>
+                  <span class="wx-chevron">&rsaquo;</span>
+                </div>
+              </div>
+              <div class="wx-divider"></div>
               <div class="wx-announcement-box" id="wx-announcement-box" title="点击编辑群公告（项目级 AGENTS.md）">
                 <div class="wx-section-title">群公告</div>
                 <div class="wx-announcement-row">
@@ -1597,6 +1872,16 @@ function mountShell() {
                   <div class="wx-workspace-preview empty" id="wx-group-workspace-preview">未指定（使用默认工作区）</div>
                   <span class="wx-chevron">&rsaquo;</span>
                 </div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-switch-box" id="wx-group-unrestricted-box" title="开启后默认自动通过所有权限申请，新建群聊也将默认开启">
+                <div class="wx-switch-text">
+                  <div class="wx-section-title">无限制模式</div>
+                  <div class="wx-switch-desc">自动通过所有权限申请</div>
+                </div>
+                <button class="wx-switch" id="wx-group-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
+                  <span class="wx-switch-knob"></span>
+                </button>
               </div>
               <div class="wx-divider"></div>
               <div class="wx-sessions-section">
@@ -1628,6 +1913,16 @@ function mountShell() {
                   <div class="wx-workspace-preview empty" id="wx-dm-workspace-preview">未指定（使用默认工作区）</div>
                   <span class="wx-chevron">&rsaquo;</span>
                 </div>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-switch-box" id="wx-dm-unrestricted-box" title="开启后默认自动通过当前私聊的所有权限申请">
+                <div class="wx-switch-text">
+                  <div class="wx-section-title">无限制模式</div>
+                  <div class="wx-switch-desc">自动通过所有权限申请</div>
+                </div>
+                <button class="wx-switch" id="wx-dm-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
+                  <span class="wx-switch-knob"></span>
+                </button>
               </div>
               <div class="wx-divider"></div>
               <div class="wx-sessions-section">
@@ -1722,6 +2017,16 @@ function mountShell() {
     createDmSession();
   });
 
+  document.getElementById('wx-title-wrap').addEventListener('click', () => {
+    if (uiState.activeChatType === 'group' && uiState.activeGroupId) {
+      openRenameGroupModal(uiState.activeGroupId);
+    }
+  });
+
+  document.getElementById('wx-group-name-box').addEventListener('click', () => {
+    openRenameGroupModal(uiState.activeGroupId);
+  });
+
   document.getElementById('wx-announcement-box').addEventListener('click', () => {
     uiState.modal = 'edit_announcement';
     renderModal();
@@ -1733,10 +2038,19 @@ function mountShell() {
     renderModal();
   });
 
+  document.getElementById('wx-group-unrestricted-box').addEventListener('click', () => {
+    setUnrestrictedMode('group', !uiState.activeGroup.unrestrictedMode);
+  });
+
   document.getElementById('wx-dm-workspace-box').addEventListener('click', () => {
     uiState.workspaceModalScope = 'dm';
     uiState.modal = 'edit_workspace';
     renderModal();
+  });
+
+  document.getElementById('wx-dm-unrestricted-box').addEventListener('click', () => {
+    if (!uiState.activeDm) return;
+    setUnrestrictedMode('dm', !uiState.activeDm.unrestrictedMode);
   });
 
   document.getElementById('wx-open-files-dir-btn').addEventListener('click', () => {
@@ -1848,6 +2162,23 @@ function mountShell() {
   document.getElementById('send-btn').addEventListener('click', () => sendMessage());
 }
 
+function formatGroupPendingSummary(pendingAgents, pendingActivities) {
+  const activities = Array.isArray(pendingActivities) ? pendingActivities : [];
+  const agents = Array.isArray(pendingAgents) ? pendingAgents : [];
+  if (activities.length > 0) {
+    const first = activities[0];
+    const status = first.status || '正在思考…';
+    if (activities.length === 1) {
+      return `${first.agentName} ${status}`;
+    }
+    return `${first.agentName} ${status} 等 ${activities.length} 人`;
+  }
+  if (agents.length > 0) {
+    return `${agents.join('、')} 正在思考…`;
+  }
+  return '';
+}
+
 function renderLeftPane() {
   const pane = document.getElementById('wx-left-pane');
   const listEl = document.getElementById('wx-group-list');
@@ -1899,7 +2230,9 @@ function renderLeftPane() {
 
     if (isDm) {
       isTyping = Boolean(entry.isPending);
-      previewText = isTyping ? '正在输入…' : entry.lastPreview || '暂无消息';
+      previewText = isTyping
+        ? entry.pendingActivity?.status || '正在思考…'
+        : entry.lastPreview || '暂无消息';
       const dmAv = resolveContactAvatar(entry.agentName || entry.name, entry.avatarText, entry.avatarColor);
       avatarHtml = `<div class="wx-dm-list-avatar" style="background:${escapeHtml(dmAv.avatarColor)}">${renderAvatarContent(dmAv)}</div>`;
       canDelete = true;
@@ -1907,7 +2240,7 @@ function renderLeftPane() {
     } else {
       isTyping = Array.isArray(entry.pendingAgents) && entry.pendingAgents.length > 0;
       previewText = isTyping
-        ? `${entry.pendingAgents.join('、')} 正在输入…`
+        ? formatGroupPendingSummary(entry.pendingAgents, entry.pendingActivities)
         : entry.lastPreview || '暂无消息';
       avatarHtml = renderMosaicHtml(entry.avatars);
       canDelete = uiState.groups.length > 1;
@@ -1926,13 +2259,16 @@ function renderLeftPane() {
         </div>
         <div class="wx-group-row-bottom">
           <div class="wx-group-preview${isTyping ? ' typing' : ''}">${escapeHtml(previewText)}</div>
-          ${canDelete ? `<button class="wx-group-del" type="button" title="${deleteTitle}">&times;</button>` : ''}
+          <div class="wx-group-actions">
+            ${!isDm ? `<button class="wx-group-rename" type="button" title="修改群名称" aria-label="修改群名称"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path></svg></button>` : ''}
+            ${canDelete ? `<button class="wx-group-del" type="button" title="${deleteTitle}">&times;</button>` : ''}
+          </div>
         </div>
       </div>
     `;
 
     item.addEventListener('click', (e) => {
-      if (e.target.closest('.wx-group-del')) return;
+      if (e.target.closest('.wx-group-actions')) return;
       if (isDm) {
         if (uiState.activeChatType !== 'dm' || entry.id !== uiState.activeDmId) {
           selectDm(entry.id);
@@ -1949,6 +2285,14 @@ function renderLeftPane() {
         }
       }
     });
+
+    const renameBtn = item.querySelector('.wx-group-rename');
+    if (renameBtn) {
+      renameBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openRenameGroupModal(entry.id);
+      });
+    }
 
     const delBtn = item.querySelector('.wx-group-del');
     if (delBtn) {
@@ -1967,7 +2311,9 @@ function renderLeftPane() {
 }
 
 function renderTopbar() {
+  const titleWrap = document.getElementById('wx-title-wrap');
   const titleEl = document.getElementById('wx-title');
+  const titleEditBtn = document.getElementById('wx-title-edit-btn');
   const badgeEl = document.getElementById('wx-topbar-badge');
   const toggleRightBtn = document.getElementById('toggle-right-btn');
   const composer = document.getElementById('composer-input');
@@ -1975,6 +2321,11 @@ function renderTopbar() {
 
   if (uiState.activeChatType === 'dm' && uiState.activeDm) {
     titleEl.textContent = uiState.activeDm.agentName;
+    if (titleWrap) {
+      titleWrap.classList.remove('editable');
+      titleWrap.title = '';
+    }
+    if (titleEditBtn) titleEditBtn.style.display = 'none';
     const sess = uiState.activeDm.activeSession;
     if (badgeEl) {
       if (sess?.mode === 'from_group' && sess.sourceGroupName) {
@@ -1989,6 +2340,11 @@ function renderTopbar() {
   } else {
     const totalCount = uiState.activeGroup.members.length + 1;
     titleEl.textContent = `${uiState.activeGroup.name} (${totalCount})`;
+    if (titleWrap) {
+      titleWrap.classList.add('editable');
+      titleWrap.title = '点击修改群名称';
+    }
+    if (titleEditBtn) titleEditBtn.style.display = 'inline-flex';
     if (badgeEl) badgeEl.style.display = 'none';
     if (toggleRightBtn) toggleRightBtn.title = '群成员与群文件';
     if (composer) composer.placeholder = '输入消息，输入 @ 可选择群成员，Enter 发送';
@@ -2087,6 +2443,14 @@ function renderRightSidebar() {
   });
   grid.appendChild(addCell);
 
+  // Render Group Name preview
+  const groupNameEl = document.getElementById('wx-group-name-preview');
+  if (groupNameEl) {
+    const gName = (uiState.activeGroup.name || '').trim() || 'Agent 群聊';
+    groupNameEl.textContent = gName;
+    groupNameEl.title = gName;
+  }
+
   // Render Announcement preview
   const annEl = document.getElementById('wx-announcement-preview');
   if (annEl) {
@@ -2115,6 +2479,14 @@ function renderRightSidebar() {
     }
   }
 
+  // Render Group Unrestricted Mode switch
+  const grpUnresBtn = document.getElementById('wx-group-unrestricted-toggle');
+  if (grpUnresBtn) {
+    const on = Boolean(uiState.activeGroup.unrestrictedMode);
+    grpUnresBtn.classList.toggle('on', on);
+    grpUnresBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+
   // Render Group Sessions
   const groupSessionsTitle = document.getElementById('wx-group-sessions-title');
   const groupSessionsList = document.getElementById('wx-group-sessions-list');
@@ -2130,7 +2502,7 @@ function renderRightSidebar() {
       item.title = s.title || '默认会话';
       const isPending = Array.isArray(s.pendingAgents) && s.pendingAgents.length > 0;
       const metaRight = isPending
-        ? `<span class="typing">${escapeHtml(s.pendingAgents.join('、'))} 正在输入…</span>`
+        ? `<span class="typing">${escapeHtml(formatGroupPendingSummary(s.pendingAgents, s.pendingActivities))}</span>`
         : `<span>${s.messageCount || 0} 条消息</span>`;
       item.innerHTML = `
         <div class="wx-session-top">
@@ -2227,7 +2599,15 @@ function renderDmRightSidebar() {
   `;
   const dmProfAv = document.getElementById('wx-dm-profile-avatar');
   if (dmProfAv) {
-    dmProfAv.addEventListener('click', () => openAgentCard(dm.agentName));
+    dmProfAv.addEventListener('click', () => {
+      closeAvatarContextMenu();
+      openAgentCard(dm.agentName);
+    });
+    dmProfAv.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openAvatarContextMenu(dm.agentName, e.clientX, e.clientY);
+    });
   }
 
   if (dmWsEl) {
@@ -2243,6 +2623,13 @@ function renderDmRightSidebar() {
     }
   }
 
+  const dmUnresBtn = document.getElementById('wx-dm-unrestricted-toggle');
+  if (dmUnresBtn) {
+    const on = Boolean(dm.unrestrictedMode);
+    dmUnresBtn.classList.toggle('on', on);
+    dmUnresBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+
   // Render Sessions
   const sessions = dm.sessions || [];
   sessionsTitle.textContent = `会话 (${sessions.length})`;
@@ -2254,7 +2641,7 @@ function renderDmRightSidebar() {
     item.className = `wx-session-item${isActive ? ' active' : ''}`;
     item.title = s.title || '新对话';
     const metaRight = s.isPending
-      ? `<span class="typing">正在输入…</span>`
+      ? `<span class="typing">${escapeHtml(s.pendingActivity?.status || '正在思考…')}</span>`
       : `<span>${s.messageCount || 0} 条消息</span>`;
     item.innerHTML = `
       <div class="wx-session-top">
@@ -2424,6 +2811,128 @@ function renderAttachmentsHtml(attachments) {
     .join('');
 }
 
+function renderQuestionnaireCardHtml(msg, isDm) {
+  const q = msg?.questionnaire;
+  if (!q) return '';
+  const status = q.status || 'pending';
+  const statusLabel =
+    status === 'submitted' ? '已完成' : status === 'skipped' ? '已跳过' : '点击填写';
+  const sourceLabel = q.sourceLabel || (isDm ? '确认问卷' : '群问卷');
+  const qCount = Array.isArray(q.questions) ? q.questions.length : 0;
+
+  let descText = q.description || '';
+  if (status === 'submitted' && Array.isArray(q.answers) && q.answers.length > 0) {
+    descText = q.answers
+      .map((a, idx) => {
+        const parts = [...(a.selected || [])];
+        if (a.customText) parts.push(a.customText);
+        return `${idx + 1}. ${parts.join('、') || '已填写'}`;
+      })
+      .join('；');
+  } else if (status === 'skipped') {
+    descText = `已跳过此问卷（共 ${qCount} 题）· 点击可查看题目`;
+  }
+
+  const thumbSvg =
+    status === 'submitted'
+      ? `<svg viewBox="0 0 56 56" width="54" height="54" aria-hidden="true">
+          <defs>
+            <linearGradient id="qDoneGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#10b981"/>
+              <stop offset="100%" stop-color="#059669"/>
+            </linearGradient>
+          </defs>
+          <rect width="56" height="56" rx="8" fill="url(#qDoneGrad)"/>
+          <rect x="13" y="10" width="30" height="36" rx="4" fill="rgba(255,255,255,0.2)"/>
+          <circle cx="28" cy="28" r="11" fill="#ffffff"/>
+          <path d="M23 28.3l3.2 3.2 6.8-7" fill="none" stroke="#059669" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>`
+      : status === 'skipped'
+        ? `<svg viewBox="0 0 56 56" width="54" height="54" aria-hidden="true">
+            <rect width="56" height="56" rx="8" fill="#64748b"/>
+            <rect x="14" y="11" width="28" height="34" rx="4" fill="rgba(255,255,255,0.22)"/>
+            <path d="M20 22h16M20 29h12M20 36h9" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/>
+          </svg>`
+        : `<svg viewBox="0 0 56 56" width="54" height="54" aria-hidden="true">
+            <defs>
+              <linearGradient id="qPendingGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#2563eb"/>
+                <stop offset="100%" stop-color="#0891b2"/>
+              </linearGradient>
+            </defs>
+            <rect width="56" height="56" rx="8" fill="url(#qPendingGrad)"/>
+            <rect x="13" y="12" width="30" height="34" rx="4" fill="#ffffff"/>
+            <rect x="21" y="8" width="14" height="6" rx="2.5" fill="#93c5fd"/>
+            <circle cx="20" cy="23" r="2.2" fill="#07c160"/>
+            <path d="M25 23h12" stroke="#334155" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="20" cy="31" r="2.2" fill="#2563eb"/>
+            <path d="M25 31h12" stroke="#64748b" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="20" cy="39" r="2.2" fill="#cbd5e1"/>
+            <path d="M25 39h9" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>`;
+
+  const footerIcon = `<svg class="wx-survey-footer-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"></path><rect x="9" y="3" width="6" height="4" rx="1"></rect><path d="M9 12h6M9 16h4"></path></svg>`;
+
+  return `
+    <button
+      class="wx-survey-card status-${escapeHtml(status)}"
+      type="button"
+      data-q-msg-id="${escapeHtml(msg.id)}"
+      data-q-id="${escapeHtml(q.id || '')}"
+      data-q-scope="${isDm ? 'dm' : 'group'}"
+      title="${status === 'pending' ? '点击填写问卷' : '点击查看问卷结果'}"
+    >
+      <div class="wx-survey-title">${escapeHtml(q.title || sourceLabel)}</div>
+      <div class="wx-survey-body">
+        <div class="wx-survey-desc">${escapeHtml(descText)}</div>
+        <div class="wx-survey-thumb">${thumbSvg}</div>
+      </div>
+      <div class="wx-survey-footer">
+        <span class="wx-survey-source">${footerIcon}<span>${escapeHtml(sourceLabel)}</span></span>
+        <span class="wx-survey-status status-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+      </div>
+    </button>
+  `;
+}
+
+function makeForkButtonHtml(messageId) {
+  if (!messageId) return '';
+  return `<button class="wx-msg-fork-btn" type="button" data-fork-msg-id="${escapeHtml(messageId)}" title="从此处分叉为新会话" aria-label="从此处分叉为新会话"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><circle cx="18" cy="6" r="3"></circle><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"></path><path d="M12 12v3"></path></svg></button>`;
+}
+
+async function forkSessionFromMessage(messageId) {
+  if (!messageId) return;
+  try {
+    const isDm = uiState.activeChatType === 'dm' && Boolean(uiState.activeDm);
+    const args = isDm
+      ? {
+          scope: 'dm',
+          dmId: uiState.activeDmId,
+          sessionId: uiState.activeDm?.activeSessionId || '',
+          messageId,
+        }
+      : {
+          scope: 'group',
+          groupId: uiState.activeGroupId,
+          sessionId: uiState.activeGroup?.activeSessionId || '',
+          messageId,
+        };
+    const res = await app.callServerTool({
+      name: 'gc_fork_session',
+      arguments: args,
+    });
+    if (res?.isError) {
+      throw new Error(res.content?.[0]?.text || '分叉失败');
+    }
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+      scrollToBottom();
+    }
+  } catch (err) {
+    setComposerError(`分叉会话失败：${err?.message || '未知错误'}`);
+  }
+}
+
 function renderMessages() {
   const listEl = document.getElementById('message-list');
   if (!listEl) return;
@@ -2472,6 +2981,8 @@ function renderMessages() {
     const imgHtml = renderImagesHtml(m.images, isDm);
     const attachHtml = renderAttachmentsHtml(m.attachments);
 
+    const forkBtnHtml = makeForkButtonHtml(m.id);
+
     if (m.role === 'user') {
       const showBubble = Boolean(
         m.text && ((!attachHtml && !imgHtml) || !m.text.startsWith('上传了群文件：')),
@@ -2484,13 +2995,17 @@ function renderMessages() {
             ${imgHtml}
             ${attachHtml}
           </div>
+          ${forkBtnHtml}
         </div>
       `);
       continue;
     }
 
     const errClass = m.error ? ' error' : '';
+    const progClass = m.isProgress ? ' progress' : '';
+    const progressTag = m.isProgress ? `<span class="wx-progress-tag">进度</span>` : '';
     const hasText = Boolean(m.text && m.text.trim());
+    const surveyHtml = renderQuestionnaireCardHtml(m, isDm);
     if (isDm) {
       const dmMsgAv = resolveContactAvatar(
         uiState.activeDm.agentName,
@@ -2501,10 +3016,13 @@ function renderMessages() {
         <div class="wx-msg-row agent">
           <div class="wx-avatar clickable" data-agent-name="${escapeHtml(uiState.activeDm.agentName)}" title="点击查看名片 / 修改头像 / 角色配置" style="background:${escapeHtml(dmMsgAv.avatarColor)}">${renderAvatarContent(dmMsgAv)}</div>
           <div class="wx-msg-content">
-            ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            ${m.isProgress ? `<div class="wx-sender-name">${progressTag}</div>` : ''}
+            ${hasText ? `<div class="wx-bubble${errClass}${progClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            ${surveyHtml}
             ${imgHtml}
             ${attachHtml}
           </div>
+          ${forkBtnHtml}
         </div>
       `);
     } else {
@@ -2514,11 +3032,13 @@ function renderMessages() {
         <div class="wx-msg-row agent">
           <div class="wx-avatar clickable" data-agent-name="${escapeHtml(m.sender)}" title="左键查看名片，右键 @ 提及" style="background:${escapeHtml(grpMsgAv.avatarColor)}">${renderAvatarContent(grpMsgAv)}</div>
           <div class="wx-msg-content">
-            <div class="wx-sender-name"><span>${escapeHtml(m.sender)}</span>${adminTag}</div>
-            ${hasText ? `<div class="wx-bubble${errClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            <div class="wx-sender-name"><span>${escapeHtml(m.sender)}</span>${adminTag}${progressTag}</div>
+            ${hasText ? `<div class="wx-bubble${errClass}${progClass}">${formatMessageHtml(m.text)}</div>` : ''}
+            ${surveyHtml}
             ${imgHtml}
             ${attachHtml}
           </div>
+          ${forkBtnHtml}
         </div>
       `);
     }
@@ -2552,19 +3072,34 @@ function renderMessages() {
     });
   });
 
+  listEl.querySelectorAll('.wx-survey-card').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mid = btn.getAttribute('data-q-msg-id');
+      const qid = btn.getAttribute('data-q-id') || '';
+      const scope = btn.getAttribute('data-q-scope') || (isDm ? 'dm' : 'group');
+      if (mid) openQuestionnaireModal(scope, mid, qid);
+    });
+  });
+
+  listEl.querySelectorAll('.wx-msg-fork-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mid = btn.getAttribute('data-fork-msg-id');
+      if (mid) forkSessionFromMessage(mid);
+    });
+  });
+
   listEl.querySelectorAll('.wx-avatar.clickable').forEach((av) => {
     av.addEventListener('click', () => {
       const agentName = av.getAttribute('data-agent-name');
       closeAvatarContextMenu();
       if (agentName) openAgentCard(agentName);
     });
-    if (!isDm) {
-      av.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        const agentName = av.getAttribute('data-agent-name');
-        if (agentName) openAvatarContextMenu(agentName, e.clientX, e.clientY);
-      });
-    }
+    av.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      const agentName = av.getAttribute('data-agent-name');
+      if (agentName) openAvatarContextMenu(agentName, e.clientX, e.clientY);
+    });
   });
 
   if (wasAtBottom) {
@@ -2572,21 +3107,130 @@ function renderMessages() {
   }
 }
 
+function formatPermissionOptionLabel(opt) {
+  const kind = String(opt?.kind || '').toLowerCase();
+  if (kind === 'allow_once') return '允许一次';
+  if (kind === 'allow_always') return '总是允许';
+  if (kind === 'reject_once') return '拒绝';
+  if (kind === 'reject_always') return '总是拒绝';
+  const raw = String(opt?.name || opt?.optionId || '');
+  if (/^allow$/i.test(raw)) return '允许';
+  if (/^deny$/i.test(raw)) return '拒绝';
+  return raw;
+}
+
+function renderPermissionBar() {
+  const bar = document.getElementById('permission-bar');
+  if (!bar) return;
+
+  const perms =
+    uiState.activeChatType === 'dm' && uiState.activeDm
+      ? uiState.activeDm.activeSession?.pendingPermissions || []
+      : uiState.activeGroup?.pendingPermissions || [];
+
+  if (!Array.isArray(perms) || perms.length === 0) {
+    bar.innerHTML = '';
+    bar.classList.remove('active');
+    return;
+  }
+
+  bar.classList.add('active');
+  bar.innerHTML = perms
+    .map((p) => {
+      const busy = Boolean(uiState.permissionSubmittingIds[p.id]);
+      const btns = (p.options || [])
+        .map((opt) => {
+          const kind = String(opt.kind || '').toLowerCase();
+          const cls =
+            kind.startsWith('allow') || /^allow/i.test(opt.optionId)
+              ? 'primary'
+              : kind.startsWith('reject') || /^deny/i.test(opt.optionId)
+                ? 'danger'
+                : '';
+          return `<button class="wx-perm-btn ${cls}" type="button" data-perm-id="${escapeHtml(p.id)}" data-option-id="${escapeHtml(opt.optionId)}" ${busy ? 'disabled' : ''}>${escapeHtml(formatPermissionOptionLabel(opt))}</button>`;
+        })
+        .join('');
+      return `
+        <div class="wx-perm-card">
+          <div class="wx-perm-head">
+            <span class="wx-perm-badge">权限确认</span>
+            <span class="wx-perm-agent">${escapeHtml(p.agentName)}</span>
+            <span class="wx-perm-summary">${escapeHtml(p.summary || p.toolName)}</span>
+          </div>
+          ${p.detail ? `<div class="wx-perm-detail" title="${escapeHtml(p.detail)}">${escapeHtml(p.detail)}</div>` : ''}
+          <div class="wx-perm-actions">
+            <button class="wx-perm-unrestricted-link" type="button" data-perm-scope="${escapeHtml(p.scope || 'group')}" ${busy ? 'disabled' : ''}>开启无限制模式</button>
+            <div class="wx-perm-actions-right">${btns}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  bar.querySelectorAll('.wx-perm-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pid = btn.getAttribute('data-perm-id');
+      const oid = btn.getAttribute('data-option-id');
+      if (pid && oid) respondPermission(pid, oid);
+    });
+  });
+
+  bar.querySelectorAll('.wx-perm-unrestricted-link').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const scope = btn.getAttribute('data-perm-scope') || 'group';
+      setUnrestrictedMode(scope, true);
+    });
+  });
+}
+
 function renderTypingBar() {
   const bar = document.getElementById('typing-bar');
   if (!bar) return;
+
+  let items = [];
   if (uiState.activeChatType === 'dm' && uiState.activeDm) {
-    bar.textContent = uiState.activeDm.activeSession?.isPending
-      ? `${uiState.activeDm.agentName} 正在输入…`
-      : '';
+    const sess = uiState.activeDm.activeSession;
+    if (sess?.isPending) {
+      items = [
+        {
+          agentName: uiState.activeDm.agentName,
+          status: sess.pendingActivity?.status || '正在思考…',
+          phase: sess.pendingActivity?.phase || 'thinking',
+        },
+      ];
+    }
+  } else {
+    const activities = Array.isArray(uiState.activeGroup.pendingActivities)
+      ? uiState.activeGroup.pendingActivities
+      : [];
+    if (activities.length > 0) {
+      items = activities;
+    } else if (uiState.activeGroup.pendingAgents.length > 0) {
+      items = uiState.activeGroup.pendingAgents.map((agentName) => ({
+        agentName,
+        status: '正在思考…',
+        phase: 'thinking',
+      }));
+    }
+  }
+
+  if (items.length === 0) {
+    bar.innerHTML = '';
+    bar.classList.remove('active');
     return;
   }
-  const pending = uiState.activeGroup.pendingAgents;
-  if (pending.length > 0) {
-    bar.textContent = `${pending.join('、')} 正在输入…`;
-  } else {
-    bar.textContent = '';
-  }
+
+  bar.classList.add('active');
+  bar.innerHTML = items
+    .map((item) => {
+      const phase = ['queued', 'thinking', 'tool', 'writing'].includes(item.phase)
+        ? item.phase
+        : 'thinking';
+      const statusText = item.status || '正在思考…';
+      const fullTip = `${item.agentName}：${statusText}`;
+      return `<span class="wx-typing-item" title="${escapeHtml(fullTip)}"><span class="wx-typing-dot phase-${phase}"></span><span class="wx-typing-name">${escapeHtml(item.agentName)}</span><span class="wx-typing-sep">·</span><span class="wx-typing-text">${escapeHtml(statusText)}</span></span>`;
+    })
+    .join('');
 }
 
 function renderModal() {
@@ -2602,6 +3246,7 @@ function renderModal() {
   const close = () => {
     uiState.modal = null;
     uiState.editingFileSummary = false;
+    uiState.previewPendingImage = null;
     renderModal();
   };
   backdrop.addEventListener('click', (e) => {
@@ -2609,7 +3254,253 @@ function renderModal() {
   });
 
   const card = document.createElement('div');
-  card.className = `modal-card${uiState.modal === 'preview_file' || uiState.modal === 'edit_announcement' ? ' wide' : ''}`;
+  card.className = `modal-card${uiState.modal === 'preview_file' || uiState.modal === 'preview_pending_image' || uiState.modal === 'edit_announcement' || uiState.modal === 'questionnaire' ? ' wide' : ''}`;
+
+  if (uiState.modal === 'questionnaire') {
+    const ref = uiState.activeQuestionnaire;
+    const q = findQuestionnaireByRef(ref);
+    if (!q) {
+      uiState.modal = null;
+      uiState.activeQuestionnaire = null;
+      uiState.questionnaireDraft = null;
+      modalRoot.innerHTML = '';
+      return;
+    }
+
+    const isPending = q.status === 'pending';
+    const questions = Array.isArray(q.questions) ? q.questions : [];
+    if (
+      !uiState.questionnaireDraft ||
+      uiState.questionnaireDraft.messageId !== ref.messageId ||
+      uiState.questionnaireDraft.answers.length !== questions.length
+    ) {
+      uiState.questionnaireDraft = {
+        messageId: ref.messageId,
+        answers: questions.map(() => ({ selected: [], useCustom: false, customText: '' })),
+      };
+    }
+    const draftAnswers = uiState.questionnaireDraft.answers;
+
+    const parseOptDisplay = (raw) => {
+      const isRec = /^\(\s*Recommended\s*\)\s*/i.test(raw) || /^（\s*推荐\s*）\s*/i.test(raw);
+      const clean = raw
+        .replace(/^\(\s*Recommended\s*\)\s*/i, '')
+        .replace(/^（\s*推荐\s*）\s*/i, '')
+        .trim();
+      return { clean: clean || raw, isRec };
+    };
+
+    const statusBadgeText =
+      q.status === 'submitted' ? '已完成' : q.status === 'skipped' ? '已跳过' : '待填写';
+
+    card.innerHTML = `
+      <div class="modal-header">
+        <div class="wx-q-modal-title-wrap">
+          <span class="modal-title">${escapeHtml(q.title || q.sourceLabel || '群问卷')}</span>
+          <span class="wx-q-modal-sub">${escapeHtml(q.agentName || '')} 发起 · ${escapeHtml(q.sourceLabel || '群问卷')} · ${statusBadgeText}</span>
+        </div>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body wx-q-modal-body" id="wx-q-modal-body"></div>
+      <div class="modal-footer wx-q-modal-footer">
+        ${
+          isPending
+            ? `
+              <button class="modal-btn" id="wx-q-skip-btn" type="button">跳过问卷</button>
+              <div class="wx-q-footer-right">
+                <span class="modal-error" id="wx-q-error"></span>
+                <button class="modal-btn" id="wx-q-cancel-btn" type="button">取消</button>
+                <button class="modal-btn primary" id="wx-q-submit-btn" type="button">提交问卷</button>
+              </div>
+            `
+            : `<button class="modal-btn primary" id="wx-q-close-btn" type="button">关闭</button>`
+        }
+      </div>
+    `;
+
+    card.querySelector('.modal-close').addEventListener('click', close);
+    const bodyEl = card.querySelector('#wx-q-modal-body');
+
+    const updateSubmitState = () => {
+      if (!isPending) return;
+      const submitBtn = card.querySelector('#wx-q-submit-btn');
+      if (!submitBtn) return;
+      const allAnswered = draftAnswers.every(
+        (a) => (a.selected && a.selected.length > 0) || (a.useCustom && a.customText.trim().length > 0),
+      );
+      submitBtn.disabled = !allAnswered;
+    };
+
+    const renderQuestionsBody = () => {
+      bodyEl.innerHTML = '';
+      questions.forEach((item, qIdx) => {
+        const block = document.createElement('div');
+        block.className = 'wx-q-item';
+
+        const modeTag = item.isMultiSelect ? '多选' : '单选';
+        const savedAns = !isPending && Array.isArray(q.answers) ? q.answers[qIdx] : null;
+        const draft = draftAnswers[qIdx];
+
+        const headHtml = `
+          <div class="wx-q-item-head">
+            <span class="wx-q-item-num">${qIdx + 1}.</span>
+            <span class="wx-q-item-text">${escapeHtml(item.question)}</span>
+            <span class="wx-q-item-type">${modeTag}</span>
+          </div>
+        `;
+        block.innerHTML = headHtml;
+
+        const optsWrap = document.createElement('div');
+        optsWrap.className = 'wx-q-options';
+
+        (item.options || []).forEach((rawOpt) => {
+          const { clean, isRec } = parseOptDisplay(rawOpt);
+          const isChecked = isPending
+            ? draft.selected.includes(clean)
+            : Boolean(
+                savedAns &&
+                  ((savedAns.selected || []).includes(clean) ||
+                    (savedAns.selected || []).includes(rawOpt)),
+              );
+
+          const optBtn = document.createElement('button');
+          optBtn.type = 'button';
+          optBtn.className = `wx-q-option${isChecked ? ' selected' : ''}${!isPending ? ' readonly' : ''}`;
+          optBtn.innerHTML = `
+            <span class="wx-q-indicator ${item.isMultiSelect ? 'multi' : 'single'}${isChecked ? ' checked' : ''}"></span>
+            <span class="wx-q-option-label">${escapeHtml(clean)}</span>
+            ${isRec ? '<span class="wx-q-rec-badge">推荐</span>' : ''}
+          `;
+          if (isPending) {
+            optBtn.addEventListener('click', () => {
+              if (item.isMultiSelect) {
+                const pos = draft.selected.indexOf(clean);
+                if (pos >= 0) draft.selected.splice(pos, 1);
+                else draft.selected.push(clean);
+              } else {
+                draft.selected = [clean];
+                draft.useCustom = false;
+              }
+              renderQuestionsBody();
+              updateSubmitState();
+            });
+          }
+          optsWrap.appendChild(optBtn);
+        });
+
+        // "其他（自定义输入）" option
+        const customChecked = isPending
+          ? Boolean(draft.useCustom)
+          : Boolean(savedAns && savedAns.customText);
+        if (isPending || customChecked) {
+          const customWrap = document.createElement('div');
+          customWrap.className = `wx-q-option wx-q-custom-row${customChecked ? ' selected' : ''}${!isPending ? ' readonly' : ''}`;
+          customWrap.innerHTML = `
+            <span class="wx-q-indicator ${item.isMultiSelect ? 'multi' : 'single'}${customChecked ? ' checked' : ''}"></span>
+            <span class="wx-q-option-label">其他</span>
+            ${
+              isPending
+                ? `<input class="wx-q-custom-input" type="text" placeholder="输入自定义回答或补充说明…" value="${escapeHtml(draft.customText || '')}" />`
+                : `<span class="wx-q-custom-readonly">${escapeHtml(savedAns?.customText || '')}</span>`
+            }
+          `;
+          if (isPending) {
+            const inputEl = customWrap.querySelector('.wx-q-custom-input');
+            customWrap.addEventListener('click', (e) => {
+              if (e.target === inputEl) return;
+              if (item.isMultiSelect) {
+                draft.useCustom = !draft.useCustom;
+              } else {
+                draft.selected = [];
+                draft.useCustom = true;
+              }
+              renderQuestionsBody();
+              updateSubmitState();
+              if (draft.useCustom) {
+                const nextInput = bodyEl.querySelectorAll('.wx-q-custom-input')[qIdx];
+                if (nextInput) nextInput.focus();
+              }
+            });
+            inputEl.addEventListener('focus', () => {
+              if (!draft.useCustom) {
+                if (!item.isMultiSelect) draft.selected = [];
+                draft.useCustom = true;
+                customWrap.classList.add('selected');
+                customWrap.querySelector('.wx-q-indicator')?.classList.add('checked');
+                if (!item.isMultiSelect) {
+                  optsWrap.querySelectorAll('.wx-q-option:not(.wx-q-custom-row)').forEach((el) => {
+                    el.classList.remove('selected');
+                    el.querySelector('.wx-q-indicator')?.classList.remove('checked');
+                  });
+                }
+                updateSubmitState();
+              }
+            });
+            inputEl.addEventListener('input', () => {
+              draft.customText = inputEl.value;
+              if (inputEl.value.trim() && !draft.useCustom) {
+                if (!item.isMultiSelect) draft.selected = [];
+                draft.useCustom = true;
+              }
+              updateSubmitState();
+            });
+          }
+          optsWrap.appendChild(customWrap);
+        }
+
+        block.appendChild(optsWrap);
+        bodyEl.appendChild(block);
+      });
+    };
+
+    renderQuestionsBody();
+    updateSubmitState();
+
+    if (isPending) {
+      const cancelBtn = card.querySelector('#wx-q-cancel-btn');
+      const skipBtn = card.querySelector('#wx-q-skip-btn');
+      const submitBtn = card.querySelector('#wx-q-submit-btn');
+      const errEl = card.querySelector('#wx-q-error');
+
+      cancelBtn.addEventListener('click', close);
+
+      const doSend = async (skipped) => {
+        errEl.textContent = '';
+        submitBtn.disabled = true;
+        skipBtn.disabled = true;
+        submitBtn.textContent = skipped ? '提交问卷' : '提交中…';
+        try {
+          const payloadAnswers = draftAnswers.map((a, idx) => ({
+            questionIndex: idx,
+            selected: [...(a.selected || [])],
+            customText: a.useCustom ? (a.customText || '').trim() : '',
+          }));
+          await submitQuestionnaire({
+            scope: ref.scope,
+            messageId: ref.messageId,
+            questionnaireId: q.id,
+            answers: payloadAnswers,
+            skipped,
+          });
+        } catch (err) {
+          errEl.textContent = err?.message || '提交失败';
+          skipBtn.disabled = false;
+          submitBtn.textContent = '提交问卷';
+          updateSubmitState();
+        }
+      };
+
+      submitBtn.addEventListener('click', () => doSend(false));
+      skipBtn.addEventListener('click', () => doSend(true));
+    } else {
+      card.querySelector('#wx-q-close-btn').addEventListener('click', close);
+    }
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
 
   if (uiState.modal === 'edit_announcement') {
     card.innerHTML = `
@@ -2737,6 +3628,76 @@ function renderModal() {
     modalRoot.innerHTML = '';
     modalRoot.appendChild(backdrop);
     setTimeout(() => wsInput.focus(), 0);
+    return;
+  }
+
+  if (uiState.modal === 'rename_group') {
+    const targetGroup =
+      uiState.groups.find((g) => g.id === uiState.renameGroupId) || uiState.activeGroup;
+    const currentName = (targetGroup?.name || '').trim();
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">修改群名称</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-label">群聊名称</div>
+        <input id="rename-group-name-input" class="modal-input" type="text" maxlength="80" placeholder="输入新的群聊名称" />
+        <div class="modal-error" id="rename-group-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="cancel-rename-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="confirm-rename-btn" type="button">保存</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-rename-btn').addEventListener('click', close);
+    const nameInput = card.querySelector('#rename-group-name-input');
+    const errEl = card.querySelector('#rename-group-error');
+    const confirmBtn = card.querySelector('#confirm-rename-btn');
+    nameInput.value = currentName;
+
+    const submit = async () => {
+      const nextName = nameInput.value.trim();
+      if (!nextName) {
+        errEl.textContent = '群名称不能为空';
+        nameInput.focus();
+        return;
+      }
+      if (nextName === currentName) {
+        close();
+        return;
+      }
+      errEl.textContent = '';
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = '保存中…';
+      try {
+        await renameGroup(targetGroup?.id || uiState.activeGroupId, nextName);
+      } catch (err) {
+        errEl.textContent = err?.message || '修改群名称失败';
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = '保存';
+      }
+    };
+
+    confirmBtn.addEventListener('click', submit);
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    });
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    setTimeout(() => {
+      nameInput.focus();
+      nameInput.select();
+    }, 0);
     return;
   }
 
@@ -2868,6 +3829,42 @@ function renderModal() {
       }
     });
 
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    return;
+  }
+
+  if (uiState.modal === 'preview_pending_image') {
+    const item = uiState.previewPendingImage;
+    if (!item || !item.previewDataUrl) {
+      close();
+      return;
+    }
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">${escapeHtml(item.fileName || '图片预览')}</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="preview-meta">
+          <div><strong>待发送图片</strong> · ${escapeHtml(formatBytes(item.size))}</div>
+        </div>
+        <img class="preview-img" src="${item.previewDataUrl}" alt="${escapeHtml(item.fileName || '图片')}" />
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn danger" id="pending-img-remove-btn" type="button">移除图片</button>
+        <button class="modal-btn primary" id="pending-img-close-btn" type="button">关闭</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#pending-img-close-btn').addEventListener('click', close);
+    card.querySelector('#pending-img-remove-btn').addEventListener('click', () => {
+      uiState.pendingAttachments = uiState.pendingAttachments.filter((a) => a.id !== item.id);
+      renderComposerAttachments();
+      syncSendButtonState();
+      close();
+    });
     backdrop.appendChild(card);
     modalRoot.innerHTML = '';
     modalRoot.appendChild(backdrop);
@@ -3030,9 +4027,10 @@ function renderModal() {
     const agentFilePath = member.filePath || availMatch?.filePath || dmMatch?.filePath || '';
     const isAdmin = Boolean(!isDmView && member.isAdmin);
     const canConfigureModel = isDmView ? Boolean(uiState.activeDm?.activeSession) : Boolean(groupMatch);
-    const currentModel = isDmView
+    const rawCurrentModel = isDmView
       ? uiState.activeDm?.activeSession?.model || ''
       : groupMatch?.model || '';
+    const currentModel = rawCurrentModel === '加载模型列表中…' ? '' : rawCurrentModel;
     const currentEffort = isDmView
       ? uiState.activeDm?.activeSession?.effort || ''
       : groupMatch?.effort || '';
@@ -3067,22 +4065,32 @@ function renderModal() {
         : []),
     ].join('');
 
+    const modelsUpdatedText = uiState.availableModels.length > 0
+      ? (uiState.modelsUpdatedAt
+          ? `已沿用上次缓存的模型列表（${formatModelsUpdatedAt(uiState.modelsUpdatedAt)}）`
+          : '已沿用上次缓存的模型列表')
+      : '尚未缓存模型列表，请点击「刷新」拉取';
+
     const modelConfigHtml = canConfigureModel
       ? `
         <div class="wx-card-config">
           <div class="wx-card-config-row">
             <label class="wx-card-config-label" for="card-model-select">模型</label>
-            <select id="card-model-select" class="wx-card-select"${uiState.modelsLoading && !uiState.modelsLoaded ? ' disabled' : ''}>
-              ${uiState.modelsLoading && !uiState.modelsLoaded ? '<option>加载模型列表中…</option>' : modelOptionsHtml}
+            <select id="card-model-select" class="wx-card-select"${uiState.modelsLoading ? ' disabled' : ''}>
+              ${modelOptionsHtml}
             </select>
+            <button id="card-model-refresh-btn" class="wx-card-refresh-btn" type="button" title="从本地 agy CLI 拉取最新模型列表"${uiState.modelsLoading ? ' disabled' : ''}>${uiState.modelsLoading ? '刷新中…' : '刷新'}</button>
           </div>
           <div class="wx-card-config-row">
             <label class="wx-card-config-label" for="card-effort-select">思考强度</label>
-            <select id="card-effort-select" class="wx-card-select">
+            <select id="card-effort-select" class="wx-card-select"${uiState.modelsLoading ? ' disabled' : ''}>
               ${effortOptionsHtml}
             </select>
           </div>
-          ${uiState.cardSavedMsg ? `<div class="wx-card-config-status">${escapeHtml(uiState.cardSavedMsg)}</div>` : ''}
+          <div class="wx-card-config-meta">
+            <span class="wx-card-config-hint">${escapeHtml(modelsUpdatedText)}</span>
+            ${uiState.cardSavedMsg ? `<span class="wx-card-config-status">${escapeHtml(uiState.cardSavedMsg)}</span>` : ''}
+          </div>
         </div>
       `
       : '';
@@ -3157,7 +4165,7 @@ function renderModal() {
               </div>`
             : ''
         }
-        <div class="modal-error" id="card-error"></div>
+        <div class="modal-error" id="card-error">${escapeHtml(uiState.cardErrorMsg || '')}</div>
       </div>
       ${
         !isDmView
@@ -3277,11 +4285,20 @@ function renderModal() {
     }
     const modelSel = card.querySelector('#card-model-select');
     const effortSel = card.querySelector('#card-effort-select');
+    const refreshModelsBtn = card.querySelector('#card-model-refresh-btn');
+    if (refreshModelsBtn) {
+      refreshModelsBtn.addEventListener('click', () => {
+        refreshModelsList();
+      });
+    }
     if (modelSel && effortSel) {
       const onConfigChange = async (changedModel) => {
+        if (uiState.modelsLoading) return;
+        uiState.cardErrorMsg = '';
         const errEl = card.querySelector('#card-error');
         if (errEl) errEl.textContent = '';
-        const nextModel = modelSel.value;
+        const rawNextModel = modelSel.value;
+        const nextModel = rawNextModel === '加载模型列表中…' ? '' : rawNextModel;
         let nextEffort = effortSel.value;
         if (changedModel && nextModel) {
           const fam = uiState.availableModels.find((m) => m.id === nextModel);
@@ -3292,7 +4309,8 @@ function renderModal() {
         try {
           await saveAgentModelConfig(isDmView ? 'dm' : 'group', member.name, nextModel, nextEffort);
         } catch (err) {
-          if (errEl) errEl.textContent = err?.message || '保存失败';
+          uiState.cardErrorMsg = err?.message || '保存失败';
+          if (errEl) errEl.textContent = uiState.cardErrorMsg;
         }
       };
       modelSel.addEventListener('change', () => onConfigChange(true));
@@ -3457,12 +4475,16 @@ function render() {
   renderTopbar();
   renderRightSidebar();
   renderMessages();
+  renderPermissionBar();
   renderTypingBar();
   const isEditingInModal =
     (uiState.modal === 'preview_file' && uiState.editingFileSummary) ||
+    uiState.modal === 'preview_pending_image' ||
     uiState.modal === 'agent_card' ||
     uiState.modal === 'edit_announcement' ||
     uiState.modal === 'edit_workspace' ||
+    uiState.modal === 'rename_group' ||
+    uiState.modal === 'questionnaire' ||
     uiState.modal === 'create_group' ||
     uiState.modal === 'upload_file';
   const modalRoot = document.getElementById('modal-root');

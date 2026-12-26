@@ -22,9 +22,16 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DISPATCH_DEPTH = 4;
 const ADMIN_PROMPT_VERSION = 2;
-const GROUP_FORMAT_VERSION = 2;
+const GROUP_FORMAT_VERSION = 3;
+const AGY_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min with ZERO output
+const AGY_MODELS_IDLE_TIMEOUT_MS = 90 * 1000; // 90s with ZERO output
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_MS = 60 * 1000; // 60s cooldown
+const agentCircuitBreakers = new Map(); // key: `${agentName}::${model || 'default'}` -> { consecutiveFailures, openUntil }
+const activeRunHandles = new Map(); // runKey -> AbortController
+const stopGenerations = new Map(); // runKey -> number
 const EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const MODEL_LOADING_PLACEHOLDER = '加载模型列表中…';
 let cachedModels = null;
 let cachedModelsAt = 0;
 
@@ -582,6 +589,45 @@ function makeNewGroupSession(title = '默认会话') {
   };
 }
 
+function makeForkTitle(srcTitle) {
+  const base = String(srcTitle || '新对话').replace(/^(分叉[:：]\s*)+/, '').trim() || '新对话';
+  const full = `分叉：${base}`;
+  return full.length > 24 ? full.slice(0, 23) + '…' : full;
+}
+
+function formatQuestionnaireTranscriptNote(q) {
+  if (!q || !Array.isArray(q.questions) || q.questions.length === 0) return '';
+  const qs = q.questions.map((item, i) => `${i + 1}. ${item.question}`).join('；');
+  return ` [发起了${q.sourceLabel || '群问卷'}「${q.title || '问卷'}」：${qs}]`;
+}
+
+function formatMessagesAsTranscript(messages) {
+  const relevant = (messages || []).filter(
+    (m) => (m.role === 'user' || m.role === 'agent') && !m.error,
+  );
+  if (relevant.length === 0) return '';
+  return relevant
+    .slice(-200)
+    .map((m) => {
+      const who = m.role === 'user' ? '用户' : m.sender;
+      const imgNote =
+        Array.isArray(m.images) && m.images.length > 0
+          ? ` [发送了图片: ${m.images.map((img) => `${img.name}（${img.summary || '图片'}）`).join('、')}]`
+          : '';
+      const attachNote =
+        Array.isArray(m.attachments) && m.attachments.length > 0
+          ? ` [附文件: ${m.attachments.map((a) => `${a.name}（${a.summary || '无概要'}）`).join('、')}]`
+          : '';
+      const qNote = m.questionnaire ? formatQuestionnaireTranscriptNote(m.questionnaire) : '';
+      return `${who}: ${m.text || ''}${qNote}${imgNote}${attachNote}`.trim();
+    })
+    .join('\n\n');
+}
+
+function cloneJsonSafe(val) {
+  return JSON.parse(JSON.stringify(val));
+}
+
 function normalizeGroupSession(s) {
   const now = Date.now();
   return {
@@ -593,16 +639,20 @@ function normalizeGroupSession(s) {
     pendingReviews: Array.isArray(s?.pendingReviews) ? s.pendingReviews : [],
     memberStates:
       s?.memberStates && typeof s.memberStates === 'object' ? { ...s.memberStates } : {},
+    forkHistoryEndIndex: Number(s?.forkHistoryEndIndex) || 0,
+    forkedFromSessionId: s?.forkedFromSessionId || null,
+    forkedFromTitle: typeof s?.forkedFromTitle === 'string' ? s.forkedFromTitle : '',
   };
 }
 
-function makeNewGroup(name = 'Agent 群聊', workspaceDir = '') {
+function makeNewGroup(name = 'Agent 群聊', workspaceDir = '', unrestrictedMode = false) {
   const now = Date.now();
   const firstSession = makeNewGroupSession('默认会话');
   return {
     id: `g_${now}_${Math.random().toString(36).slice(2, 7)}`,
     name: name.trim() || 'Agent 群聊',
     workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
+    unrestrictedMode: Boolean(unrestrictedMode),
     announcement: '',
     announcementVersion: 0,
     createdAt: now,
@@ -661,6 +711,7 @@ function normalizeGroup(g) {
     id: g?.id || `g_${now}_${Math.random().toString(36).slice(2, 7)}`,
     name: g?.name || 'Agent 群聊',
     workspaceDir: typeof g?.workspaceDir === 'string' ? g.workspaceDir : '',
+    unrestrictedMode: Boolean(g?.unrestrictedMode),
     announcement: typeof g?.announcement === 'string' ? g.announcement : '',
     announcementVersion: Number(g?.announcementVersion) || 0,
     createdAt: g?.createdAt || now,
@@ -738,7 +789,8 @@ function formatGroupHistoryForDm(group, groupSession = null) {
         Array.isArray(m.attachments) && m.attachments.length > 0
           ? ` [附文件: ${m.attachments.map((a) => `${a.name}（${a.summary || '无概要'}）`).join('、')}]`
           : '';
-      return `${who}: ${m.text || ''}${imgNote}${attachNote}`.trim();
+      const qNote = m.questionnaire ? formatQuestionnaireTranscriptNote(m.questionnaire) : '';
+      return `${who}: ${m.text || ''}${qNote}${imgNote}${attachNote}`.trim();
     })
     .join('\n\n');
 }
@@ -813,7 +865,7 @@ function makeNewDmSession({
   return session;
 }
 
-function makeNewDm(agentDef, initialSessionOptions = {}) {
+function makeNewDm(agentDef, initialSessionOptions = {}, unrestrictedMode = false) {
   const now = Date.now();
   const firstSession = makeNewDmSession(initialSessionOptions);
   return {
@@ -823,6 +875,7 @@ function makeNewDm(agentDef, initialSessionOptions = {}) {
     avatarText: agentDef.avatarText || makeAvatarText(agentDef.name),
     avatarColor: agentDef.avatarColor || hashColor(agentDef.name),
     source: agentDef.source || 'global',
+    unrestrictedMode: Boolean(unrestrictedMode),
     createdAt: now,
     updatedAt: now,
     unreadCount: 0,
@@ -850,6 +903,10 @@ function normalizeDmSession(s) {
       typeof s?.seededGroupTranscript === 'string' ? s.seededGroupTranscript : '',
     seededGroupFilesNote:
       typeof s?.seededGroupFilesNote === 'string' ? s.seededGroupFilesNote : '',
+    seededForkTranscript:
+      typeof s?.seededForkTranscript === 'string' ? s.seededForkTranscript : '',
+    forkedFromSessionId: s?.forkedFromSessionId || null,
+    forkedFromTitle: typeof s?.forkedFromTitle === 'string' ? s.forkedFromTitle : '',
     conversationId: s?.conversationId || null,
     fallbackMode: Boolean(s?.fallbackMode),
     createdAt: s?.createdAt || now,
@@ -874,12 +931,124 @@ function normalizeDm(d) {
     avatarText: d?.avatarText || makeAvatarText(d?.agentName || 'AI'),
     avatarColor: d?.avatarColor || hashColor(d?.agentName || 'AI'),
     source: d?.source || 'global',
+    unrestrictedMode: Boolean(d?.unrestrictedMode),
     createdAt: d?.createdAt || now,
     updatedAt: d?.updatedAt || d?.createdAt || now,
     unreadCount: Number(d?.unreadCount) || 0,
     activeSessionId,
     sessions: rawSessions,
   };
+}
+
+function isValidModelId(val) {
+  const s = String(val || '').trim();
+  return Boolean(s) && s !== MODEL_LOADING_PLACEHOLDER;
+}
+
+function normalizeAgentModels(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const agentName = String(k || '').trim();
+    if (!agentName || !v || typeof v !== 'object') continue;
+    const model = isValidModelId(v.model) ? String(v.model).trim() : '';
+    const rawEffort = String(v.effort || '').trim().toLowerCase();
+    const effort = EFFORT_LEVELS.includes(rawEffort) ? rawEffort : '';
+    if (model || effort) {
+      out[agentName] = { model, effort };
+    }
+  }
+  return out;
+}
+
+function inferAgentModelsFromChats(groups, dms) {
+  const latest = new Map(); // agentName -> { model, effort, updatedAt }
+  const consider = (agentName, rawModel, rawEffort, updatedAt) => {
+    const name = String(agentName || '').trim();
+    if (!name) return;
+    if (String(rawModel || '').trim() === MODEL_LOADING_PLACEHOLDER) return;
+    const model = isValidModelId(rawModel) ? String(rawModel).trim() : '';
+    const eff = String(rawEffort || '').trim().toLowerCase();
+    const effort = EFFORT_LEVELS.includes(eff) ? eff : '';
+    if (!model && !effort) return;
+    const ts = Number(updatedAt) || 0;
+    const prev = latest.get(name);
+    if (!prev || ts >= prev.updatedAt) {
+      latest.set(name, { model, effort, updatedAt: ts });
+    }
+  };
+  for (const g of groups || []) {
+    for (const m of g?.members || []) {
+      consider(m?.name, m?.model, m?.effort, g?.updatedAt || g?.createdAt || 0);
+    }
+  }
+  for (const d of dms || []) {
+    for (const s of d?.sessions || []) {
+      consider(d?.agentName, s?.model, s?.effort, s?.updatedAt || s?.createdAt || d?.updatedAt || 0);
+    }
+  }
+  const out = {};
+  for (const [name, entry] of latest.entries()) {
+    out[name] = { model: entry.model, effort: entry.effort };
+  }
+  return out;
+}
+
+function normalizeModelCache(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { models: [], updatedAt: 0 };
+  }
+  const rawModels = Array.isArray(raw.models) ? raw.models : [];
+  const models = [];
+  for (const item of rawModels) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    if (!id) continue;
+    const label = String(item.label || id).trim() || id;
+    const efforts = Array.isArray(item.efforts)
+      ? item.efforts
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter((e) => EFFORT_LEVELS.includes(e))
+      : [];
+    const variants = {};
+    if (item.variants && typeof item.variants === 'object' && !Array.isArray(item.variants)) {
+      for (const [ek, ev] of Object.entries(item.variants)) {
+        const cleanK = String(ek || '').trim().toLowerCase();
+        const cleanV = String(ev || '').trim();
+        if (EFFORT_LEVELS.includes(cleanK) && cleanV) {
+          variants[cleanK] = cleanV;
+        }
+      }
+    }
+    models.push({ id, label, efforts, variants });
+  }
+  const updatedAt = Number(raw.updatedAt) || 0;
+  return { models, updatedAt: models.length > 0 ? updatedAt : 0 };
+}
+
+function getSavedAgentModel(agentName) {
+  const name = String(agentName || '').trim();
+  const entry = name ? state.agentModels?.[name] : null;
+  const model = isValidModelId(entry?.model) ? String(entry.model).trim() : '';
+  const rawEffort = String(entry?.effort || '').trim().toLowerCase();
+  const effort = EFFORT_LEVELS.includes(rawEffort) ? rawEffort : '';
+  return { model, effort };
+}
+
+function setSavedAgentModel(agentName, model, effort) {
+  const name = String(agentName || '').trim();
+  if (!name) return;
+  if (!state.agentModels || typeof state.agentModels !== 'object') {
+    state.agentModels = {};
+  }
+  const cleanModel = isValidModelId(model) ? String(model).trim() : '';
+  const rawEffort = String(effort || '').trim().toLowerCase();
+  const cleanEffort = EFFORT_LEVELS.includes(rawEffort) ? rawEffort : '';
+  if (cleanModel || cleanEffort) {
+    state.agentModels[name] = { model: cleanModel, effort: cleanEffort };
+  } else {
+    delete state.agentModels[name];
+  }
 }
 
 function loadState() {
@@ -890,8 +1059,14 @@ function loadState() {
         ? parsed.dms.map(normalizeDm).filter((d) => d.agentName)
         : [];
       const agentAvatars = normalizeAgentAvatars(parsed.agentAvatars);
+      const modelCache = normalizeModelCache(parsed.modelCache);
+      const hasExplicitAgentModels =
+        parsed.agentModels && typeof parsed.agentModels === 'object' && !Array.isArray(parsed.agentModels);
       if (Array.isArray(parsed.groups) && parsed.groups.length > 0) {
         const groups = parsed.groups.map(normalizeGroup);
+        const agentModels = hasExplicitAgentModels
+          ? normalizeAgentModels(parsed.agentModels)
+          : inferAgentModelsFromChats(groups, dms);
         const activeGroupId = groups.some((g) => g.id === parsed.activeGroupId)
           ? parsed.activeGroupId
           : groups[0].id;
@@ -900,7 +1075,17 @@ function loadState() {
           : dms[0]?.id || null;
         const activeChatType =
           parsed.activeChatType === 'dm' && activeDmId ? 'dm' : 'group';
-        return { activeChatType, activeGroupId, activeDmId, groups, dms, agentAvatars };
+        return {
+          activeChatType,
+          activeGroupId,
+          activeDmId,
+          defaultUnrestrictedMode: Boolean(parsed.defaultUnrestrictedMode),
+          groups,
+          dms,
+          agentAvatars,
+          agentModels,
+          modelCache,
+        };
       }
       if (Array.isArray(parsed.members) || Array.isArray(parsed.messages)) {
         const g = normalizeGroup({
@@ -908,13 +1093,19 @@ function loadState() {
           members: Array.isArray(parsed.members) ? parsed.members : [],
           messages: Array.isArray(parsed.messages) ? parsed.messages : [],
         });
+        const agentModels = hasExplicitAgentModels
+          ? normalizeAgentModels(parsed.agentModels)
+          : inferAgentModelsFromChats([g], dms);
         return {
           activeChatType: 'group',
           activeGroupId: g.id,
           activeDmId: null,
+          defaultUnrestrictedMode: Boolean(parsed.defaultUnrestrictedMode),
           groups: [g],
           dms,
           agentAvatars,
+          agentModels,
+          modelCache,
         };
       }
     }
@@ -926,13 +1117,20 @@ function loadState() {
     activeChatType: 'group',
     activeGroupId: initial.id,
     activeDmId: null,
+    defaultUnrestrictedMode: false,
     groups: [initial],
     dms: [],
     agentAvatars: {},
+    agentModels: {},
+    modelCache: { models: [], updatedAt: 0 },
   };
 }
 
 let state = loadState();
+if (state.modelCache && Array.isArray(state.modelCache.models) && state.modelCache.models.length > 0) {
+  cachedModels = state.modelCache.models;
+  cachedModelsAt = Number(state.modelCache.updatedAt) || 0;
+}
 
 function saveState() {
   const tmpPath = stateFilePath + '.tmp';
@@ -959,11 +1157,26 @@ function getGroup(groupId) {
   return active;
 }
 
+// Live file ownership claims inside groupFilesDir to prevent concurrent agents from claiming each other's disk files:
+// Map<normalizedPathKey, { agentName: string, mtimeMs: number, updatedAt: number }>
+const groupDirClaimedByAgent = new Map();
+
 function upsertGroupFile(group, { name, buffer, summary, uploader }) {
   const dir = getGroupFilesDir(group.id);
   const safeName = sanitizeFileName(name, '.md');
   const fullPath = path.join(dir, safeName);
   fs.writeFileSync(fullPath, buffer);
+  let diskMtimeMs = Date.now();
+  try {
+    diskMtimeMs = fs.statSync(fullPath).mtimeMs;
+  } catch {
+    // ignore
+  }
+  groupDirClaimedByAgent.set(normalizePathKey(fullPath), {
+    agentName: uploader,
+    mtimeMs: diskMtimeMs,
+    updatedAt: Date.now(),
+  });
 
   const textForSummary = isTextFile(safeName) ? buffer.toString('utf8') : '';
   const finalSummary =
@@ -977,6 +1190,7 @@ function upsertGroupFile(group, { name, buffer, summary, uploader }) {
     existing.uploader = uploader;
     existing.size = buffer.length;
     existing.uploadedAt = now;
+    existing.diskMtimeMs = diskMtimeMs;
     return existing;
   }
 
@@ -988,12 +1202,13 @@ function upsertGroupFile(group, { name, buffer, summary, uploader }) {
     uploader,
     size: buffer.length,
     uploadedAt: now,
+    diskMtimeMs,
   };
   group.files.unshift(record);
   return record;
 }
 
-function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
+function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes, thisTurnTouchedPaths = null) {
   const dir = getGroupFilesDir(group.id);
   const added = [];
   let entries;
@@ -1002,6 +1217,8 @@ function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
   } catch {
     return added;
   }
+  const touchedSet = thisTurnTouchedPaths instanceof Set ? thisTurnTouchedPaths : new Set();
+
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const fullPath = path.join(dir, entry.name);
@@ -1014,7 +1231,29 @@ function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
     const prevMtime = knownFileMtimes.get(entry.name);
     if (prevMtime !== undefined && prevMtime === stat.mtimeMs) continue;
 
-    // Newly created or modified directly on disk by the agent
+    const pathKey = normalizePathKey(fullPath);
+    const touchedByThisAgent = touchedSet.has(pathKey);
+    const existingRecord = group.files.find((f) => f.name === entry.name);
+
+    // If this exact file version on disk was already recorded by another agent, the user,
+    // or an earlier upsert in this turn (e.g. mid-turn progress <group_file>), do NOT re-claim it!
+    if (
+      !touchedByThisAgent &&
+      existingRecord &&
+      existingRecord.diskMtimeMs !== undefined &&
+      existingRecord.diskMtimeMs === stat.mtimeMs
+    ) {
+      continue;
+    }
+
+    // If another concurrent agent explicitly claimed this path via a live write/edit tool call,
+    // do NOT steal attribution while the other agent is still running!
+    const liveClaim = groupDirClaimedByAgent.get(pathKey);
+    if (!touchedByThisAgent && liveClaim && liveClaim.agentName !== uploaderName) {
+      continue;
+    }
+
+    // Newly created or modified directly on disk by this agent
     let summary = '';
     if (isTextFile(entry.name)) {
       try {
@@ -1029,13 +1268,14 @@ function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
     }
 
     const now = Date.now();
-    let record = group.files.find((f) => f.name === entry.name);
+    let record = existingRecord;
     if (record) {
       record.path = fullPath;
       record.size = stat.size;
       record.summary = summary;
       record.uploader = uploaderName;
       record.uploadedAt = now;
+      record.diskMtimeMs = stat.mtimeMs;
     } else {
       record = {
         id: `f_${now}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1045,9 +1285,15 @@ function syncExternalFilesFromDisk(group, uploaderName, knownFileMtimes) {
         uploader: uploaderName,
         size: stat.size,
         uploadedAt: now,
+        diskMtimeMs: stat.mtimeMs,
       };
       group.files.unshift(record);
     }
+    groupDirClaimedByAgent.set(pathKey, {
+      agentName: uploaderName,
+      mtimeMs: stat.mtimeMs,
+      updatedAt: now,
+    });
     added.push(record);
   }
   return added;
@@ -1093,10 +1339,17 @@ function extractGroupFileBlocks(responseText) {
 
 // Per-group-session pending agents: Map<`${groupId}::${sessionId}`, Set<agentName>>
 const pendingByGroupSession = new Map();
+// Per-group-session-agent live activity: Map<`${groupId}::${sessionId}::${agentName}`, { status, phase, updatedAt }>
+const agentActivityByGroupSession = new Map();
 const agentQueues = new Map();
 // Per-DM-session pending keys: Set<`${dmId}::${sessionId}`>
 const pendingDmSessions = new Set();
+// Per-DM-session live activity: Map<`${dmId}::${sessionId}`, { status, phase, updatedAt }>
+const dmActivityBySession = new Map();
 const dmSessionQueues = new Map();
+// Live interactive permission requests awaiting user decision in ACP mode:
+// Map<permId, { id, scope, groupId, dmId, sessionId, agentName, toolName, title, detail, options, createdAt, resolve }>
+const pendingPermissionRequests = new Map();
 let activeGlobalRuns = 0;
 const globalWaiters = [];
 
@@ -1164,19 +1417,272 @@ function getGroupPendingAgents(groupId) {
   return Array.from(names);
 }
 
+function setGroupAgentActivity(groupId, sessionId, agentName, status, phase = 'thinking') {
+  if (!groupId || !sessionId || !agentName || !status) return;
+  agentActivityByGroupSession.set(`${groupId}::${sessionId}::${agentName}`, {
+    status: String(status).trim(),
+    phase: String(phase || 'thinking'),
+    updatedAt: Date.now(),
+  });
+}
+
+function clearGroupAgentActivity(groupId, sessionId, agentName) {
+  agentActivityByGroupSession.delete(`${groupId}::${sessionId}::${agentName}`);
+}
+
+function getGroupSessionPendingActivities(groupId, sessionId) {
+  const pSet = pendingByGroupSession.get(`${groupId}::${sessionId}`);
+  if (!pSet || pSet.size === 0) return [];
+  const items = [];
+  for (const agentName of pSet) {
+    const act = agentActivityByGroupSession.get(`${groupId}::${sessionId}::${agentName}`);
+    items.push({
+      agentName,
+      status: act?.status || '正在思考…',
+      phase: act?.phase || 'thinking',
+    });
+  }
+  return items;
+}
+
+function getGroupPendingActivities(groupId) {
+  const prefix = `${groupId}::`;
+  const byAgent = new Map();
+  for (const [key, set] of pendingByGroupSession.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    const sessionId = key.slice(prefix.length);
+    for (const agentName of set) {
+      const act = agentActivityByGroupSession.get(`${groupId}::${sessionId}::${agentName}`);
+      const prev = byAgent.get(agentName);
+      if (!prev || (act && act.updatedAt >= prev.updatedAt)) {
+        byAgent.set(agentName, {
+          agentName,
+          status: act?.status || '正在思考…',
+          phase: act?.phase || 'thinking',
+          updatedAt: act?.updatedAt || 0,
+        });
+      }
+    }
+  }
+  return Array.from(byAgent.values()).map(({ agentName, status, phase }) => ({
+    agentName,
+    status,
+    phase,
+  }));
+}
+
+function setDmSessionActivity(dmId, sessionId, status, phase = 'thinking') {
+  if (!dmId || !sessionId || !status) return;
+  dmActivityBySession.set(`${dmId}::${sessionId}`, {
+    status: String(status).trim(),
+    phase: String(phase || 'thinking'),
+    updatedAt: Date.now(),
+  });
+}
+
+function clearDmSessionActivity(dmId, sessionId) {
+  dmActivityBySession.delete(`${dmId}::${sessionId}`);
+}
+
+function getDmSessionPendingActivity(dmId, sessionId) {
+  const key = `${dmId}::${sessionId}`;
+  if (!pendingDmSessions.has(key)) return null;
+  const act = dmActivityBySession.get(key);
+  return {
+    status: act?.status || '正在思考…',
+    phase: act?.phase || 'thinking',
+  };
+}
+
+function getDmPendingActivity(dmId) {
+  const prefix = `${dmId}::`;
+  let latest = null;
+  for (const key of pendingDmSessions) {
+    if (!key.startsWith(prefix)) continue;
+    const act = dmActivityBySession.get(key);
+    const candidate = {
+      status: act?.status || '正在思考…',
+      phase: act?.phase || 'thinking',
+      updatedAt: act?.updatedAt || 0,
+    };
+    if (!latest || candidate.updatedAt >= latest.updatedAt) {
+      latest = candidate;
+    }
+  }
+  return latest ? { status: latest.status, phase: latest.phase } : null;
+}
+
+function formatPermissionDetail(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return '';
+  const params = toolCall.args || toolCall.rawInput || {};
+  const cmd = getToolParam(params, ['CommandLine', 'command', 'cmd']);
+  if (cmd) return cmd.slice(0, 400);
+  const fp = getToolParam(params, ['Path', 'TargetFile', 'AbsolutePath', 'path', 'file_path']);
+  if (fp) {
+    const summary = getToolParam(params, ['toolSummary', 'description']);
+    return summary ? `${summary} (${fp})` : fp;
+  }
+  const url = getToolParam(params, ['Url', 'url']);
+  if (url) return url;
+  if (toolCall.title && typeof toolCall.title === 'string') {
+    return toolCall.title.slice(0, 300);
+  }
+  try {
+    const s = JSON.stringify(params);
+    return s && s !== '{}' ? s.slice(0, 300) : '';
+  } catch {
+    return '';
+  }
+}
+
+function registerPermissionRequest({
+  scope,
+  groupId = '',
+  dmId = '',
+  sessionId = '',
+  agentName = '',
+  toolCall = null,
+  options = [],
+  signal = null,
+}) {
+  const permId = `perm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const toolName = String(toolCall?.name || '').trim() || 'tool';
+  const desc = describeToolActivity(toolName, toolCall?.args || toolCall?.rawInput || null);
+  const normalizedOptions = Array.isArray(options)
+    ? options
+        .filter((o) => o && typeof o.optionId === 'string')
+        .map((o) => ({
+          optionId: o.optionId,
+          name: String(o.name || o.optionId),
+          kind: String(o.kind || ''),
+        }))
+    : [];
+  const promise = new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      pendingPermissionRequests.delete(permId);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve(val);
+    };
+    const onAbort = () => done(null);
+    if (signal) {
+      if (signal.aborted) {
+        done(null);
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    pendingPermissionRequests.set(permId, {
+      id: permId,
+      scope,
+      groupId,
+      dmId,
+      sessionId,
+      agentName,
+      toolName,
+      summary: desc.active,
+      title: String(toolCall?.title || toolName),
+      detail: formatPermissionDetail(toolCall),
+      options: normalizedOptions,
+      createdAt: Date.now(),
+      resolve: done,
+    });
+  });
+  return { permId, promise };
+}
+
+function serializePermissionRequest(entry) {
+  return {
+    id: entry.id,
+    scope: entry.scope,
+    groupId: entry.groupId,
+    dmId: entry.dmId,
+    sessionId: entry.sessionId,
+    agentName: entry.agentName,
+    toolName: entry.toolName,
+    summary: entry.summary,
+    title: entry.title,
+    detail: entry.detail,
+    options: entry.options,
+    createdAt: entry.createdAt,
+  };
+}
+
+function getPendingPermissionsForGroupSession(groupId, sessionId) {
+  const list = [];
+  for (const entry of pendingPermissionRequests.values()) {
+    if (entry.scope === 'group' && entry.groupId === groupId && entry.sessionId === sessionId) {
+      list.push(serializePermissionRequest(entry));
+    }
+  }
+  return list.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function getPendingPermissionsForDmSession(dmId, sessionId) {
+  const list = [];
+  for (const entry of pendingPermissionRequests.values()) {
+    if (entry.scope === 'dm' && entry.dmId === dmId && entry.sessionId === sessionId) {
+      list.push(serializePermissionRequest(entry));
+    }
+  }
+  return list.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+function pickAutoApproveOptionId(options) {
+  if (!Array.isArray(options) || options.length === 0) return null;
+  const allowAlways = options.find((o) => String(o?.kind || '').toLowerCase() === 'allow_always');
+  if (allowAlways?.optionId) return allowAlways.optionId;
+  const allowOnce = options.find((o) => String(o?.kind || '').toLowerCase() === 'allow_once');
+  if (allowOnce?.optionId) return allowOnce.optionId;
+  const byName = options.find((o) => /^allow/i.test(String(o?.optionId || o?.name || '')));
+  return byName?.optionId || options[0]?.optionId || null;
+}
+
+function autoApprovePendingPermissionsMatching(predicate) {
+  for (const entry of Array.from(pendingPermissionRequests.values())) {
+    if (predicate(entry)) {
+      const optId = pickAutoApproveOptionId(entry.options);
+      entry.resolve(optId);
+    }
+  }
+}
+
+function cancelPendingPermissionsMatching(predicate) {
+  for (const entry of Array.from(pendingPermissionRequests.values())) {
+    if (predicate(entry)) {
+      entry.resolve(null);
+    }
+  }
+}
+
 function clearGroupPending(groupId) {
   const prefix = `${groupId}::`;
   for (const key of Array.from(pendingByGroupSession.keys())) {
     if (key.startsWith(prefix)) pendingByGroupSession.delete(key);
   }
+  for (const key of Array.from(agentActivityByGroupSession.keys())) {
+    if (key.startsWith(prefix)) agentActivityByGroupSession.delete(key);
+  }
+  cancelPendingPermissionsMatching((e) => e.scope === 'group' && e.groupId === groupId);
 }
 
 function clearGroupSessionPending(groupId, sessionId) {
-  pendingByGroupSession.delete(`${groupId}::${sessionId}`);
+  const prefix = `${groupId}::${sessionId}`;
+  pendingByGroupSession.delete(prefix);
+  for (const key of Array.from(agentActivityByGroupSession.keys())) {
+    if (key.startsWith(`${prefix}::`)) agentActivityByGroupSession.delete(key);
+  }
+  cancelPendingPermissionsMatching(
+    (e) => e.scope === 'group' && e.groupId === groupId && e.sessionId === sessionId,
+  );
 }
 
 function hasAnyPending() {
-  if (pendingDmSessions.size > 0) return true;
+  if (pendingDmSessions.size > 0 || pendingPermissionRequests.size > 0) return true;
   for (const set of pendingByGroupSession.values()) {
     if (set.size > 0) return true;
   }
@@ -1198,22 +1704,182 @@ function releaseSlot() {
   if (next) next();
 }
 
+function getCircuitKey(agentName, model) {
+  return `${String(agentName || '').trim()}::${String(model || '').trim() || 'default'}`;
+}
+
+function checkCircuitBreaker(agentName, model) {
+  const key = getCircuitKey(agentName, model);
+  const entry = agentCircuitBreakers.get(key);
+  if (!entry) return { open: false, remainingMs: 0, consecutiveFailures: 0 };
+  const now = Date.now();
+  if (entry.openUntil && now < entry.openUntil) {
+    return {
+      open: true,
+      remainingMs: entry.openUntil - now,
+      consecutiveFailures: entry.consecutiveFailures || CIRCUIT_FAILURE_THRESHOLD,
+    };
+  }
+  // Cooldown expired -> allow half-open probe
+  if (entry.openUntil && now >= entry.openUntil) {
+    entry.openUntil = 0;
+  }
+  return { open: false, remainingMs: 0, consecutiveFailures: entry.consecutiveFailures || 0 };
+}
+
+function recordAgentSuccess(agentName, model) {
+  agentCircuitBreakers.delete(getCircuitKey(agentName, model));
+}
+
+function recordAgentFailure(agentName, model) {
+  const key = getCircuitKey(agentName, model);
+  const prev = agentCircuitBreakers.get(key) || { consecutiveFailures: 0, openUntil: 0 };
+  const nextCount = prev.consecutiveFailures + 1;
+  let opened = false;
+  let openUntil = 0;
+  if (nextCount >= CIRCUIT_FAILURE_THRESHOLD) {
+    opened = true;
+    openUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+  }
+  agentCircuitBreakers.set(key, { consecutiveFailures: nextCount, openUntil });
+  return { opened, consecutiveFailures: nextCount, cooldownMs: CIRCUIT_COOLDOWN_MS };
+}
+
+function clearAgentCircuitBreaker(agentName) {
+  const prefix = `${String(agentName || '').trim()}::`;
+  for (const key of Array.from(agentCircuitBreakers.keys())) {
+    if (key.startsWith(prefix)) {
+      agentCircuitBreakers.delete(key);
+    }
+  }
+}
+
+function pushGroupSystemError(groupId, sessionId, agentName, err) {
+  try {
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) return;
+    const session = (group.sessions || []).find((s) => s.id === sessionId);
+    if (!session) return;
+    if (!Array.isArray(session.messages)) session.messages = [];
+    const member = group.members.find((m) => m.name === agentName);
+    const now = Date.now();
+    const detail = (err && (err.message || String(err))) || '未知异常';
+    session.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: member?.name || agentName,
+      senderIsAdmin: Boolean(member?.isAdmin),
+      avatarText: member?.avatarText || makeAvatarText(agentName),
+      avatarColor: member?.avatarColor || hashColor(agentName),
+      text: `[系统异常] ${detail}`,
+      timestamp: now,
+      error: true,
+    });
+    session.updatedAt = now;
+    group.updatedAt = now;
+    if (state.activeChatType !== 'group' || state.activeGroupId !== group.id) {
+      group.unreadCount = (group.unreadCount || 0) + 1;
+    }
+    saveState();
+  } catch {
+    // Never let error reporting break queue cleanup
+  }
+}
+
+function pushDmSystemError(dmId, sessionId, err) {
+  try {
+    const dm = (state.dms || []).find((d) => d.id === dmId);
+    if (!dm) return;
+    const session = (dm.sessions || []).find((s) => s.id === sessionId);
+    if (!session) return;
+    if (!Array.isArray(session.messages)) session.messages = [];
+    const now = Date.now();
+    const detail = (err && (err.message || String(err))) || '未知异常';
+    session.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: dm.agentName,
+      avatarText: dm.avatarText,
+      avatarColor: dm.avatarColor,
+      text: `[系统异常] ${detail}`,
+      timestamp: now,
+      error: true,
+    });
+    session.updatedAt = now;
+    dm.updatedAt = now;
+    if (state.activeChatType !== 'dm' || state.activeDmId !== dm.id) {
+      dm.unreadCount = (dm.unreadCount || 0) + 1;
+    }
+    saveState();
+  } catch {
+    // Never let error reporting break queue cleanup
+  }
+}
+
+function getGroupRunKey(groupId, sessionId, agentName) {
+  return `group::${groupId}::${sessionId}::${agentName}`;
+}
+
+function getDmRunKey(dmId, sessionId) {
+  return `dm::${dmId}::${sessionId}`;
+}
+
+function getStopGeneration(runKey) {
+  return stopGenerations.get(runKey) || 0;
+}
+
+function requestStopRun(runKey) {
+  stopGenerations.set(runKey, getStopGeneration(runKey) + 1);
+  const ctrl = activeRunHandles.get(runKey);
+  if (ctrl) {
+    try {
+      ctrl.abort();
+    } catch {
+      // ignore
+    }
+    return true;
+  }
+  return false;
+}
+
 function enqueueForAgent(groupId, sessionId, agentName, taskFn) {
   const key = `${groupId}::${sessionId}::${agentName}`;
+  const runKey = getGroupRunKey(groupId, sessionId, agentName);
+  const enqueuedGen = getStopGeneration(runKey);
   const prev = agentQueues.get(key) || Promise.resolve();
   const next = prev
     .catch(() => {})
     .then(async () => {
       const pSet = getPendingSet(groupId, sessionId);
+      if (getStopGeneration(runKey) !== enqueuedGen) {
+        return;
+      }
       pSet.add(agentName);
+      if (activeGlobalRuns >= MAX_CONCURRENCY) {
+        setGroupAgentActivity(groupId, sessionId, agentName, '排队等待中…', 'queued');
+      } else if (!agentActivityByGroupSession.has(`${groupId}::${sessionId}::${agentName}`)) {
+        setGroupAgentActivity(groupId, sessionId, agentName, '正在思考…', 'thinking');
+      }
+      const ctrl = new AbortController();
+      activeRunHandles.set(runKey, ctrl);
       try {
         await acquireSlot();
+        if (ctrl.signal.aborted || getStopGeneration(runKey) !== enqueuedGen) {
+          return;
+        }
+        setGroupAgentActivity(groupId, sessionId, agentName, '正在思考…', 'thinking');
         try {
-          await taskFn();
+          await taskFn(ctrl.signal);
+        } catch (err) {
+          pushGroupSystemError(groupId, sessionId, agentName, err);
         } finally {
           releaseSlot();
         }
       } finally {
+        if (activeRunHandles.get(runKey) === ctrl) {
+          activeRunHandles.delete(runKey);
+        }
+        clearGroupAgentActivity(groupId, sessionId, agentName);
         pSet.delete(agentName);
       }
     });
@@ -1223,19 +1889,41 @@ function enqueueForAgent(groupId, sessionId, agentName, taskFn) {
 
 function enqueueForDmSession(dmId, sessionId, taskFn) {
   const key = `${dmId}::${sessionId}`;
+  const runKey = getDmRunKey(dmId, sessionId);
+  const enqueuedGen = getStopGeneration(runKey);
   const prev = dmSessionQueues.get(key) || Promise.resolve();
   const next = prev
     .catch(() => {})
     .then(async () => {
+      if (getStopGeneration(runKey) !== enqueuedGen) {
+        return;
+      }
       pendingDmSessions.add(key);
+      if (activeGlobalRuns >= MAX_CONCURRENCY) {
+        setDmSessionActivity(dmId, sessionId, '排队等待中…', 'queued');
+      } else if (!dmActivityBySession.has(key)) {
+        setDmSessionActivity(dmId, sessionId, '正在思考…', 'thinking');
+      }
+      const ctrl = new AbortController();
+      activeRunHandles.set(runKey, ctrl);
       try {
         await acquireSlot();
+        if (ctrl.signal.aborted || getStopGeneration(runKey) !== enqueuedGen) {
+          return;
+        }
+        setDmSessionActivity(dmId, sessionId, '正在思考…', 'thinking');
         try {
-          await taskFn();
+          await taskFn(ctrl.signal);
+        } catch (err) {
+          pushDmSystemError(dmId, sessionId, err);
         } finally {
           releaseSlot();
         }
       } finally {
+        if (activeRunHandles.get(runKey) === ctrl) {
+          activeRunHandles.delete(runKey);
+        }
+        clearDmSessionActivity(dmId, sessionId);
         pendingDmSessions.delete(key);
       }
     });
@@ -1243,31 +1931,893 @@ function enqueueForDmSession(dmId, sessionId, taskFn) {
   return next;
 }
 
+const AGY_HIDDEN_LAUNCHER = path.join(__dirname, 'bin', 'agy-hidden.exe');
+
+function encodeHiddenLauncherPayload(cwd, exe, args) {
+  const parts = [];
+  const pushStr = (s) => {
+    const b = Buffer.from(String(s ?? ''), 'utf8');
+    const len = Buffer.alloc(4);
+    len.writeInt32LE(b.length, 0);
+    parts.push(len, b);
+  };
+  pushStr(cwd || '');
+  pushStr(exe || '');
+  const cnt = Buffer.alloc(4);
+  cnt.writeInt32LE(args.length, 0);
+  parts.push(cnt);
+  for (const a of args) pushStr(a);
+  return Buffer.concat(parts);
+}
+
+function formatIdleDuration(ms) {
+  if (ms >= 60_000 && ms % 60_000 === 0) return `${ms / 60_000} 分钟`;
+  if (ms >= 60_000) return `${(ms / 60_000).toFixed(1)} 分钟`;
+  return `${Math.max(1, Math.round(ms / 1000))} 秒`;
+}
+
+function getDefaultIdleTimeoutMs() {
+  const envVal = Number(process.env.AGC_IDLE_TIMEOUT_MS);
+  return Number.isFinite(envVal) && envVal > 0 ? envVal : AGY_IDLE_TIMEOUT_MS;
+}
+
 function execAgy(agyBin, args, options = {}) {
   return new Promise((resolve) => {
+    const signal = options.signal || null;
+    if (signal && signal.aborted) {
+      resolve({ code: -1, timedOut: false, aborted: true, stdout: '', stderr: '已手动终止' });
+      return;
+    }
+    const cwd = options.cwd && fs.existsSync(options.cwd) ? options.cwd : '';
+    const idleTimeoutMs =
+      Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+        ? options.idleTimeoutMs
+        : getDefaultIdleTimeoutMs();
+    const useHiddenLauncher =
+      process.platform === 'win32' && fs.existsSync(AGY_HIDDEN_LAUNCHER);
     const spawnOpts = {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [useHiddenLauncher ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
       env: process.env,
     };
-    if (options.cwd && fs.existsSync(options.cwd)) {
-      spawnOpts.cwd = options.cwd;
+    if (!useHiddenLauncher && cwd) {
+      spawnOpts.cwd = cwd;
     }
-    const child = spawn(agyBin, args, spawnOpts);
+    const child = useHiddenLauncher
+      ? spawn(AGY_HIDDEN_LAUNCHER, [], spawnOpts)
+      : spawn(agyBin, args, spawnOpts);
     let stdout = '';
     let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let idleTimer = null;
+    let forceKillTimer = null;
+
+    const killChildWithFallback = (onForceFinish) => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      forceKillTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        onForceFinish();
+      }, 2000);
+    };
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      clearTimers();
+      killChildWithFallback(() => {
+        finish({ code: -1, timedOut: false, aborted: true, stdout, stderr: '已手动终止' });
+      });
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve(result);
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const resetIdleTimer = () => {
+      if (settled || aborted || idleTimeoutMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (settled || aborted) return;
+        timedOut = true;
+        killChildWithFallback(() => {
+          finish({
+            code: -1,
+            timedOut: true,
+            aborted: false,
+            stdout,
+            stderr: `调用超时：连续 ${formatIdleDuration(idleTimeoutMs)} 无任何输出，已终止卡死进程${stderr ? `\n${stderr}` : ''}`,
+          });
+        });
+      }, idleTimeoutMs);
+    };
+
+    resetIdleTimer();
+
+    let stdoutLineBuf = '';
+    const onLine = typeof options.onLine === 'function' ? options.onLine : null;
+
     child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8');
+      const str = chunk.toString('utf8');
+      stdout += str;
+      resetIdleTimer();
+      if (onLine) {
+        stdoutLineBuf += str;
+        let nl;
+        while ((nl = stdoutLineBuf.indexOf('\n')) >= 0) {
+          const line = stdoutLineBuf.slice(0, nl).trim();
+          stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+          if (line) {
+            try {
+              onLine(line);
+            } catch {
+              // ignore callback errors
+            }
+          }
+        }
+      }
     });
     child.stderr.on('data', (chunk) => {
       stderr += chunk.toString('utf8');
+      resetIdleTimer();
     });
     child.on('error', (err) => {
-      resolve({ code: -1, stdout, stderr: err.message });
+      finish({ code: -1, timedOut: false, aborted, stdout, stderr: err.message });
     });
     child.on('close', (code) => {
-      resolve({ code: code ?? -1, stdout, stderr });
+      if (onLine && stdoutLineBuf.trim()) {
+        try {
+          onLine(stdoutLineBuf.trim());
+        } catch {
+          // ignore
+        }
+        stdoutLineBuf = '';
+      }
+      if (aborted) {
+        finish({ code: -1, timedOut: false, aborted: true, stdout, stderr: '已手动终止' });
+        return;
+      }
+      if (timedOut) {
+        finish({
+          code: -1,
+          timedOut: true,
+          aborted: false,
+          stdout,
+          stderr: `调用超时：连续 ${formatIdleDuration(idleTimeoutMs)} 无任何输出，已终止卡死进程${stderr ? `\n${stderr}` : ''}`,
+        });
+        return;
+      }
+      finish({ code: code ?? -1, timedOut: false, aborted: false, stdout, stderr });
     });
+    if (useHiddenLauncher && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(encodeHiddenLauncherPayload(cwd, agyBin, args));
+    }
+  });
+}
+
+function normalizeAskQuestions(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return [];
+  const out = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = rawQuestions[i];
+    if (!q || typeof q !== 'object') continue;
+    const questionText = String(q.question || '').trim();
+    if (!questionText) continue;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((o) => String(o ?? '').trim())
+      .filter((o) => o.length > 0);
+    out.push({
+      id: `qi_${i}`,
+      question: questionText,
+      options,
+      isMultiSelect: Boolean(q.is_multi_select ?? q.isMultiSelect),
+    });
+  }
+  return out;
+}
+
+function stripRecommendedPrefix(opt) {
+  return String(opt || '')
+    .replace(/^\(\s*Recommended\s*\)\s*/i, '')
+    .replace(/^（\s*推荐\s*）\s*/i, '')
+    .trim();
+}
+
+function buildQuestionnairePayload(questions, preambleText, agentName, isDm) {
+  const now = Date.now();
+  const qList = normalizeAskQuestions(questions);
+  const sourceLabel = isDm ? '确认问卷' : '群问卷';
+  let title = '';
+  let description = '';
+
+  if (qList.length === 1) {
+    title = truncateInline(qList[0].question, 52);
+    const optPreview = qList[0].options.map(stripRecommendedPrefix).slice(0, 4).join(' / ');
+    const kindLabel = qList[0].isMultiSelect ? '多选' : '单选';
+    description = optPreview
+      ? `${kindLabel} · 选项：${optPreview}（支持自定义回答）`
+      : `${kindLabel} · 点击卡片查看并填写`;
+  } else {
+    title = `${agentName} 发起的${sourceLabel}（共 ${qList.length} 题）`;
+    description = qList.map((q, idx) => `${idx + 1}. ${q.question}`).join('；');
+    if (description.length > 140) {
+      description = description.slice(0, 139) + '…';
+    }
+  }
+
+  return {
+    id: `q_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    title,
+    description,
+    sourceLabel,
+    agentName,
+    questions: qList,
+    status: 'pending', // 'pending' | 'submitted' | 'skipped'
+    answers: null,
+    submittedAt: null,
+    createdAt: now,
+  };
+}
+
+function runAgyAcpTurn({
+  agyBin,
+  prompt,
+  cwd = '',
+  addDirs = [],
+  agentName = '',
+  conversationId = null,
+  model = '',
+  effort = '',
+  signal = null,
+  idleTimeoutMs = getDefaultIdleTimeoutMs(),
+  isUnrestricted = null,
+  onActivity = null,
+  onProgressMessage = null,
+  onToolFileTouched = null,
+  onPermissionRequest = null,
+}) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) {
+      resolve({
+        code: -1,
+        timedOut: false,
+        aborted: true,
+        stdout: '',
+        stderr: '已手动终止',
+        conversation_id: conversationId || null,
+        response: null,
+        askQuestion: null,
+        textBeforeAsk: '',
+        createdPaths: [],
+        editedPaths: [],
+      });
+      return;
+    }
+
+    const effectiveCwd = cwd && fs.existsSync(cwd) ? cwd : '';
+    const sessionCwd = effectiveCwd || process.cwd();
+    const acpArgs = ['acp'];
+    const seenDirs = new Set();
+    for (const d of addDirs || []) {
+      if (!d || !fs.existsSync(d)) continue;
+      const key = normalizePathKey(d);
+      if (seenDirs.has(key)) continue;
+      seenDirs.add(key);
+      acpArgs.push('--add-dir', d);
+    }
+    if (agentName) {
+      acpArgs.push('--agent', agentName);
+    }
+
+    const isBatchWrapper =
+      process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(agyBin || ''));
+    const spawnCmd = isBatchWrapper ? 'cmd.exe' : agyBin;
+    const spawnArgs = isBatchWrapper ? ['/c', agyBin, ...acpArgs] : acpArgs;
+    const child = spawn(spawnCmd, spawnArgs, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      cwd: effectiveCwd || undefined,
+      env: process.env,
+    });
+
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let idleTimer = null;
+    let forceKillTimer = null;
+    let waitingPermissionCount = 0;
+    let activeSessionId = conversationId || null;
+    let stderr = '';
+    let stdoutBuf = '';
+    let nextRpcId = 1;
+    const pendingRpc = new Map();
+
+    let responseText = '';
+    let currentStepId = '';
+    let currentStepText = '';
+    let hasFlushedProgress = false;
+    let textBeforeAsk = '';
+    let sawAskQuestion = false;
+    let askQuestion = null;
+    const createdPaths = [];
+    const editedPaths = [];
+    const seenToolFiles = new Set();
+
+    const hasUnclosedBlockTag = (str) => {
+      const opens = (str.match(/<group_file\b/gi) || []).length;
+      const closes = (str.match(/<\/group_file>/gi) || []).length;
+      return opens > closes;
+    };
+
+    const flushStepProgress = () => {
+      if (sawAskQuestion) return;
+      const trimmed = currentStepText.trim();
+      if (!trimmed) {
+        currentStepText = '';
+        return;
+      }
+      if (hasUnclosedBlockTag(trimmed)) return;
+      currentStepText = '';
+      hasFlushedProgress = true;
+      try {
+        onProgressMessage?.(trimmed);
+      } catch {
+        // ignore callback errors
+      }
+    };
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+    };
+
+    const killChildSafe = (afterKill) => {
+      try {
+        if (!child.killed) child.kill();
+      } catch {
+        // ignore
+      }
+      if (afterKill) {
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        forceKillTimer = setTimeout(() => {
+          try {
+            if (!child.killed) child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          afterKill();
+        }, 1500);
+      }
+    };
+
+    const rejectAllPending = (err) => {
+      for (const [, entry] of pendingRpc.entries()) {
+        entry.reject(err);
+      }
+      pendingRpc.clear();
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      rejectAllPending(new Error('ACP session ended'));
+      killChildSafe();
+      resolve(result);
+    };
+
+    const sendJson = (obj) => {
+      if (settled || !child.stdin || child.stdin.destroyed) return;
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n');
+      } catch {
+        // ignore broken pipe
+      }
+    };
+
+    const rpc = (method, params) =>
+      new Promise((res, rej) => {
+        if (settled) {
+          rej(new Error('ACP session already settled'));
+          return;
+        }
+        const id = nextRpcId++;
+        pendingRpc.set(id, { resolve: res, reject: rej });
+        sendJson({ jsonrpc: '2.0', id, method, params });
+      });
+
+    const resetIdleTimer = () => {
+      if (settled || aborted || idleTimeoutMs <= 0) return;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (waitingPermissionCount > 0) return;
+      idleTimer = setTimeout(() => {
+        if (settled || aborted || waitingPermissionCount > 0) return;
+        timedOut = true;
+        killChildSafe(() => {
+          finish({
+            code: -1,
+            timedOut: true,
+            aborted: false,
+            stdout: '',
+            stderr: `调用超时：连续 ${formatIdleDuration(idleTimeoutMs)} 无任何输出，已终止卡死进程${stderr ? `\n${stderr}` : ''}`,
+            conversation_id: activeSessionId,
+            response: null,
+            askQuestion: null,
+            textBeforeAsk: '',
+            createdPaths,
+            editedPaths,
+          });
+        });
+      }, idleTimeoutMs);
+    };
+
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      if (activeSessionId) {
+        sendJson({
+          jsonrpc: '2.0',
+          method: 'session/cancel',
+          params: { sessionId: activeSessionId },
+        });
+      }
+      clearTimers();
+      killChildSafe(() => {
+        finish({
+          code: -1,
+          timedOut: false,
+          aborted: true,
+          stdout: '',
+          stderr: '已手动终止',
+          conversation_id: activeSessionId,
+          response: null,
+          askQuestion: null,
+          textBeforeAsk: '',
+          createdPaths,
+          editedPaths,
+        });
+      });
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+    }
+
+    const handleSessionUpdate = (u) => {
+      if (!u || typeof u !== 'object') return;
+      const kind = String(u.sessionUpdate || '');
+
+      if (kind === 'agent_thought_chunk') {
+        const msgId = u.messageId ? String(u.messageId) : '';
+        if (msgId && currentStepId && msgId !== currentStepId && currentStepText.trim()) {
+          flushStepProgress();
+        }
+        if (msgId) currentStepId = msgId;
+        if (!sawAskQuestion) {
+          onActivity?.({ status: '正在深度思考…', phase: 'thinking' });
+        }
+        return;
+      }
+
+      if (kind === 'tool_call' || kind === 'tool_call_update') {
+        const toolName = String(u.name || '').trim();
+        const toolNameLower = toolName.toLowerCase();
+        const status = String(u.status || '').toLowerCase();
+        const params = u.args || u.rawInput || null;
+
+        if (toolNameLower === 'ask_question') {
+          const qs = normalizeAskQuestions(params?.questions);
+          if (qs.length > 0) {
+            if (!sawAskQuestion && currentStepText.trim()) {
+              textBeforeAsk = currentStepText.trim();
+            }
+            askQuestion = {
+              toolCallId: String(u.toolCallId || ''),
+              questions: qs,
+            };
+            sawAskQuestion = true;
+            currentStepText = '';
+            onActivity?.({ status: '正在发起问卷…', phase: 'writing' });
+          }
+          return;
+        }
+
+        // Native harness behavior: text emitted alongside a tool call is a mid-turn progress update!
+        if (kind === 'tool_call' || (status !== 'completed' && status !== 'done')) {
+          flushStepProgress();
+        }
+
+        const desc = describeToolActivity(toolName, params);
+        const touchedFilePath =
+          DM_CREATE_TOOLS.has(toolNameLower) || DM_EDIT_TOOLS.has(toolNameLower)
+            ? extractPathFromToolParams(params)
+            : '';
+        if (touchedFilePath) {
+          try {
+            onToolFileTouched?.(touchedFilePath, toolNameLower);
+          } catch {
+            // ignore
+          }
+        }
+        if (status === 'completed' || status === 'done') {
+          onActivity?.({ status: desc.done, phase: 'thinking' });
+          const filePath = touchedFilePath || extractPathFromToolParams(params);
+          if (filePath) {
+            const dedupeKey = `${u.toolCallId || ''}::${toolNameLower}::${filePath}`;
+            if (!seenToolFiles.has(dedupeKey)) {
+              seenToolFiles.add(dedupeKey);
+              if (DM_CREATE_TOOLS.has(toolNameLower)) {
+                createdPaths.push({ filePath, toolName: toolNameLower });
+              } else if (DM_EDIT_TOOLS.has(toolNameLower)) {
+                editedPaths.push({ filePath, toolName: toolNameLower });
+              }
+            }
+          }
+        } else if (status === 'failed' || status === 'error') {
+          onActivity?.({ status: `${toolName || '工具'} 执行异常，正在调整…`, phase: 'thinking' });
+        } else {
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        }
+        return;
+      }
+
+      if (kind === 'agent_message_chunk') {
+        const msgId = u.messageId ? String(u.messageId) : '';
+        if (msgId && currentStepId && msgId !== currentStepId && currentStepText.trim()) {
+          flushStepProgress();
+        }
+        if (msgId) currentStepId = msgId;
+        const chunkText = u.content?.type === 'text' ? String(u.content.text || '') : '';
+        if (chunkText) {
+          if (!sawAskQuestion) {
+            currentStepText += chunkText;
+            onActivity?.({ status: '正在撰写回复…', phase: 'writing' });
+          }
+          responseText += chunkText;
+        }
+      }
+    };
+
+    const handleServerRequest = async (msg) => {
+      if (msg.method === 'session/request_permission') {
+        const params = msg.params || {};
+        const options = Array.isArray(params.options) ? params.options : [];
+        const toolCall = params.toolCall || null;
+
+        if (typeof isUnrestricted === 'function' && isUnrestricted()) {
+          const autoOptId = pickAutoApproveOptionId(options);
+          sendJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: autoOptId
+              ? { outcome: { outcome: 'selected', optionId: autoOptId } }
+              : { outcome: { outcome: 'cancelled' } },
+          });
+          return;
+        }
+
+        if (typeof onPermissionRequest !== 'function') {
+          const denyOpt =
+            options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always') ||
+            options[options.length - 1];
+          sendJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: denyOpt
+              ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
+              : { outcome: { outcome: 'cancelled' } },
+          });
+          return;
+        }
+
+        waitingPermissionCount++;
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        onActivity?.({ status: '等待你的权限确认…', phase: 'queued' });
+        try {
+          const chosenOptionId = await onPermissionRequest({ toolCall, options });
+          if (settled || aborted) return;
+          if (chosenOptionId) {
+            sendJson({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { outcome: { outcome: 'selected', optionId: chosenOptionId } },
+            });
+            onActivity?.({ status: '已收到权限确认，正在继续…', phase: 'tool' });
+          } else {
+            sendJson({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { outcome: { outcome: 'cancelled' } },
+            });
+          }
+        } catch {
+          sendJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { outcome: { outcome: 'cancelled' } },
+          });
+        } finally {
+          waitingPermissionCount = Math.max(0, waitingPermissionCount - 1);
+          resetIdleTimer();
+        }
+        return;
+      }
+
+      sendJson({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32601, message: `Method not found: ${msg.method}` },
+      });
+    };
+
+    child.stdout.on('data', (chunk) => {
+      resetIdleTimer();
+      stdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.method && msg.id !== undefined) {
+          handleServerRequest(msg);
+        } else if (msg.method === 'session/update' && msg.params?.update) {
+          handleSessionUpdate(msg.params.update);
+        } else if (msg.id !== undefined && pendingRpc.has(msg.id)) {
+          const entry = pendingRpc.get(msg.id);
+          pendingRpc.delete(msg.id);
+          entry.resolve(msg);
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+      resetIdleTimer();
+    });
+
+    child.on('error', (err) => {
+      finish({
+        code: -1,
+        timedOut: false,
+        aborted,
+        stdout: '',
+        stderr: err.message,
+        conversation_id: activeSessionId,
+        response: null,
+        askQuestion: null,
+        textBeforeAsk: '',
+        createdPaths,
+        editedPaths,
+      });
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      if (aborted) {
+        finish({
+          code: -1,
+          timedOut: false,
+          aborted: true,
+          stdout: '',
+          stderr: '已手动终止',
+          conversation_id: activeSessionId,
+          response: null,
+          askQuestion: null,
+          textBeforeAsk: '',
+          createdPaths,
+          editedPaths,
+        });
+        return;
+      }
+      finish({
+        code: code ?? -1,
+        timedOut,
+        aborted: false,
+        stdout: '',
+        stderr: stderr || `ACP 进程意外退出 (exit=${code})`,
+        conversation_id: activeSessionId,
+        response: null,
+        askQuestion: null,
+        textBeforeAsk: '',
+        createdPaths,
+        editedPaths,
+      });
+    });
+
+    resetIdleTimer();
+
+    (async () => {
+      try {
+        const initRes = await rpc('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {},
+        });
+        if (initRes?.error) {
+          throw new Error(initRes.error.message || 'ACP initialize failed');
+        }
+
+        let sessRes = null;
+        if (conversationId) {
+          const resumeRes = await rpc('session/resume', {
+            sessionId: conversationId,
+            cwd: sessionCwd,
+            mcpServers: [],
+          });
+          if (!resumeRes?.error && (resumeRes?.result?.sessionId || resumeRes?.result?.session_id)) {
+            sessRes = resumeRes;
+          }
+        }
+        if (!sessRes) {
+          sessRes = await rpc('session/new', {
+            cwd: sessionCwd,
+            mcpServers: [],
+          });
+        }
+        if (sessRes?.error) {
+          throw new Error(sessRes.error.message || 'ACP session/new failed');
+        }
+        activeSessionId = sessRes.result?.sessionId || sessRes.result?.session_id || activeSessionId;
+        if (!activeSessionId) {
+          throw new Error('ACP did not return a sessionId');
+        }
+
+        const cleanModel = isValidModelId(model) ? String(model).trim() : '';
+        const cleanEffort = String(effort || '').trim().toLowerCase();
+        const configOptions = Array.isArray(sessRes.result?.configOptions)
+          ? sessRes.result.configOptions
+          : [];
+        const availableModels = Array.isArray(sessRes.result?.models?.availableModels)
+          ? sessRes.result.models.availableModels
+          : [];
+
+        if (cleanModel) {
+          const modelOpt = configOptions.find((c) => c.id === 'model');
+          const modelValues = Array.isArray(modelOpt?.options)
+            ? modelOpt.options.map((o) => o.value)
+            : [];
+          if (modelValues.includes(cleanModel)) {
+            await rpc('session/set_config_option', {
+              sessionId: activeSessionId,
+              configId: 'model',
+              value: cleanModel,
+            });
+          } else {
+            const directVariant = availableModels.find((m) => m.modelId === cleanModel);
+            if (directVariant) {
+              await rpc('session/set_model', {
+                sessionId: activeSessionId,
+                modelId: cleanModel,
+              });
+            } else if (Array.isArray(cachedModels)) {
+              const fam = cachedModels.find(
+                (f) => f.id === cleanModel || Object.values(f.variants || {}).includes(cleanModel),
+              );
+              if (fam && modelValues.includes(fam.id)) {
+                await rpc('session/set_config_option', {
+                  sessionId: activeSessionId,
+                  configId: 'model',
+                  value: fam.id,
+                });
+              }
+            }
+          }
+        }
+
+        if (cleanEffort && EFFORT_LEVELS.includes(cleanEffort)) {
+          const effortOpt = configOptions.find(
+            (c) => c.id === 'thought_level' || c.category === 'thought_level',
+          );
+          const effortValues = Array.isArray(effortOpt?.options)
+            ? effortOpt.options.map((o) => o.value)
+            : [];
+          if (effortValues.includes(cleanEffort)) {
+            await rpc('session/set_config_option', {
+              sessionId: activeSessionId,
+              configId: effortOpt.id,
+              value: cleanEffort,
+            });
+          }
+        }
+
+        onActivity?.({ status: '正在理解消息并思考…', phase: 'thinking' });
+        const promptRes = await rpc('session/prompt', {
+          sessionId: activeSessionId,
+          prompt: [{ type: 'text', text: prompt }],
+        });
+        if (promptRes?.error) {
+          throw new Error(promptRes.error.message || 'ACP session/prompt failed');
+        }
+
+        finish({
+          code: 0,
+          timedOut: false,
+          aborted: false,
+          stdout: '',
+          stderr,
+          conversation_id: activeSessionId,
+          response: sawAskQuestion ? '' : currentStepText.trim(),
+          fullResponse: responseText,
+          hadProgressMessages: hasFlushedProgress,
+          askQuestion,
+          textBeforeAsk: textBeforeAsk.trim(),
+          createdPaths,
+          editedPaths,
+        });
+      } catch (err) {
+        if (!settled) {
+          finish({
+            code: -1,
+            timedOut,
+            aborted,
+            stdout: '',
+            stderr: (err && err.message) || stderr || 'ACP 调用失败',
+            conversation_id: activeSessionId,
+            response: null,
+            askQuestion: null,
+            textBeforeAsk: '',
+            createdPaths,
+            editedPaths,
+          });
+        }
+      }
+    })();
   });
 }
 
@@ -1312,20 +2862,54 @@ function parseAgyModelsList(stdout) {
 }
 
 async function fetchAvailableModels(forceRefresh = false) {
-  const now = Date.now();
-  if (!forceRefresh && Array.isArray(cachedModels) && now - cachedModelsAt < MODEL_CACHE_TTL_MS) {
-    return cachedModels;
+  if (!forceRefresh) {
+    return Array.isArray(cachedModels) ? cachedModels : [];
   }
-  const res = await execAgy(resolveAgyBinary(), ['models']);
+  const now = Date.now();
+  const res = await execAgy(resolveAgyBinary(), ['models'], {
+    idleTimeoutMs: AGY_MODELS_IDLE_TIMEOUT_MS,
+  });
   if (res.code === 0 && res.stdout) {
     const parsed = parseAgyModelsList(res.stdout);
     if (parsed.length > 0) {
       cachedModels = parsed;
       cachedModelsAt = now;
+      state.modelCache = { models: parsed, updatedAt: now };
+      saveState();
       return parsed;
     }
   }
   return Array.isArray(cachedModels) ? cachedModels : [];
+}
+
+async function refreshAvailableModels() {
+  const now = Date.now();
+  const res = await execAgy(resolveAgyBinary(), ['models'], {
+    idleTimeoutMs: AGY_MODELS_IDLE_TIMEOUT_MS,
+  });
+  if (res.code === 0 && res.stdout) {
+    const parsed = parseAgyModelsList(res.stdout);
+    if (parsed.length > 0) {
+      cachedModels = parsed;
+      cachedModelsAt = now;
+      state.modelCache = { models: parsed, updatedAt: now };
+      saveState();
+      return {
+        models: parsed,
+        updatedAt: now,
+        refreshed: true,
+        refreshFailed: false,
+      };
+    }
+  }
+  const errText = (res.stderr || res.stdout || '未获取到模型列表').trim();
+  return {
+    models: Array.isArray(cachedModels) ? cachedModels : [],
+    updatedAt: cachedModelsAt || 0,
+    refreshed: false,
+    refreshFailed: true,
+    error: errText.slice(0, 200),
+  };
 }
 
 function resolveModelAndEffortArgs(modelId, effort) {
@@ -1510,7 +3094,8 @@ function buildIncrementalPrompt(
         Array.isArray(m.attachments) && m.attachments.length > 0
           ? ` [附群文件: ${m.attachments.map((a) => `${a.name}（${a.summary}）`).join('、')}]`
           : '';
-      return `${who}: ${m.text || ''}${imgNote}${attachNote}`.trim();
+      const qNote = m.questionnaire ? formatQuestionnaireTranscriptNote(m.questionnaire) : '';
+      return `${who}: ${m.text || ''}${qNote}${imgNote}${attachNote}`.trim();
     })
     .join('\n\n');
 
@@ -1555,7 +3140,8 @@ function buildIncrementalPrompt(
 <send_image path="本地图片路径" summary="图片简短说明"/>
 系统会把图片直接渲染到聊天框中并自动归档到「群文件」。多张图或图文分层可直接按顺序写多个 <send_image .../> 与文字/<split/>。
 5. 下方会列出当前群文件的名称、概要与本地路径。当你判断需要查看某个文件的详细内容时，请使用读文件工具按需读取对应路径；不需要时不必读取。
-6. 直接以你的角色身份自然回复，不要输出多余的元说明。`,
+6. 中途主动汇报进度：当任务需要多步工具调用或耗时较长时，在完成一个关键阶段或准备进入下一步较耗时操作前，可以直接在调用工具的同时输出 1～2 句简短自然的进度同步（说明刚做完什么、接下来做什么），系统会立即实时发到群聊中；简单或一步即可完成的任务无需多余汇报。
+7. 直接以你的角色身份自然回复。`,
     );
     if (isAdmin) {
       lines.push(adminPromptBlock);
@@ -1574,7 +3160,8 @@ function buildIncrementalPrompt(
       lines.push(
         `【群聊消息能力更新】
 - 如需把回复按层次分成多个独立气泡发送，可在分段处插入 <split/> 标签。
-- 如需发送图片并在聊天框中直接展示（同时自动存入群文件），可插入 <send_image path="本地图片路径" summary="简短说明"/>。`,
+- 如需发送图片并在聊天框中直接展示（同时自动存入群文件），可插入 <send_image path="本地图片路径" summary="简短说明"/>。
+- 支持中途主动进度汇报：遇到多步、较耗时的任务时，在完成关键阶段或准备进入下一步耗时操作前，可在调用工具的同时输出 1～2 句简短进度说明，系统会立刻实时发到群里（简单任务无需多余汇报）。`,
       );
     }
     const currentWs = (group.workspaceDir || '').trim();
@@ -1616,6 +3203,7 @@ async function runAgentReply(
   targetMessageIndex,
   dispatchDepth = 0,
   reviewContext = null,
+  signal = null,
 ) {
   const group = state.groups.find((g) => g.id === groupId);
   if (!group) return;
@@ -1626,9 +3214,18 @@ async function runAgentReply(
   const memberState = getMemberSessionState(session, memberName);
 
   const startIndex = Math.max(0, memberState.lastSeenMsgIndex || 0);
+  const forkEnd = !memberState.conversationId ? Number(session.forkHistoryEndIndex) || 0 : 0;
   const relevantMessages = (session.messages || [])
     .slice(startIndex, targetMessageIndex)
-    .filter((m) => m.role === 'user' || (m.role === 'agent' && m.sender !== memberName));
+    .filter((m, offset) => {
+      const absIdx = startIndex + offset;
+      if (m.role === 'user') return true;
+      if (m.role === 'agent') {
+        if (absIdx < forkEnd) return !m.error;
+        return m.sender !== memberName;
+      }
+      return false;
+    });
 
   if (relevantMessages.length === 0) return;
 
@@ -1640,9 +3237,105 @@ async function runAgentReply(
   const availableMap = new Map(scanCustomAgents().map((a) => [a.name, a]));
   const agentDef = availableMap.get(memberName);
 
-  if (member.model && !cachedModels) {
-    await fetchAvailableModels(false).catch(() => {});
+  const addDirs = [groupFilesDir];
+  if (effectiveWorkspaceDir) {
+    addDirs.push(effectiveWorkspaceDir);
   }
+
+  let progressPushedCount = 0;
+  const pushProgressMessage = (rawProgressText) => {
+    const g = state.groups.find((x) => x.id === groupId);
+    const s = g?.sessions?.find((x) => x.id === sessionId);
+    const m = g?.members?.find((x) => x.name === memberName);
+    if (!g || !s || !m) return;
+    const { cleanedText, extractedFiles } = extractGroupFileBlocks(rawProgressText);
+    const savedFromBlocks = extractedFiles.map((ef) =>
+      upsertGroupFile(g, {
+        name: ef.name,
+        buffer: Buffer.from(ef.content, 'utf8'),
+        summary: ef.summary,
+        uploader: m.name,
+      }),
+    );
+    const segs = parseOrderedReplySegments(cleanedText, groupFilesDir, effectiveWorkspaceDir);
+    const nowTs = Date.now();
+    let added = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg.type === 'text' && seg.text.trim()) {
+        s.messages.push({
+          id: `m_${nowTs + i}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'agent',
+          sender: m.name,
+          senderIsAdmin: Boolean(m.isAdmin),
+          avatarText: m.avatarText,
+          avatarColor: m.avatarColor,
+          text: seg.text,
+          isProgress: true,
+          images: [],
+          attachments: [],
+          timestamp: nowTs + i,
+          error: false,
+        });
+        added++;
+      }
+    }
+    if (savedFromBlocks.length > 0 && added === 0) {
+      s.messages.push({
+        id: `m_${nowTs}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'agent',
+        sender: m.name,
+        senderIsAdmin: Boolean(m.isAdmin),
+        avatarText: m.avatarText,
+        avatarColor: m.avatarColor,
+        text: `已保存中间文件（${savedFromBlocks.map((f) => f.name).join('、')}）。`,
+        isProgress: true,
+        images: [],
+        attachments: savedFromBlocks.map((f) => ({
+          id: f.id,
+          name: f.name,
+          summary: f.summary,
+          size: f.size,
+          uploader: f.uploader,
+        })),
+        timestamp: nowTs,
+        error: false,
+      });
+      added++;
+    }
+    if (added > 0) {
+      progressPushedCount += added;
+      s.updatedAt = nowTs;
+      g.updatedAt = nowTs;
+      if (state.activeChatType !== 'group' || state.activeGroupId !== g.id) {
+        g.unreadCount = (g.unreadCount || 0) + added;
+      }
+      saveState();
+    }
+  };
+
+  const thisTurnTouchedGroupFiles = new Set();
+  const groupFilesDirKey = normalizePathKey(groupFilesDir);
+  const recordGroupToolFileTouch = (rawFilePath) => {
+    if (!rawFilePath) return;
+    try {
+      const resolved = path.isAbsolute(rawFilePath)
+        ? path.resolve(rawFilePath)
+        : path.resolve(effectiveWorkspaceDir || groupFilesDir, rawFilePath);
+      if (normalizePathKey(path.dirname(resolved)) === groupFilesDirKey) {
+        const pk = normalizePathKey(resolved);
+        thisTurnTouchedGroupFiles.add(pk);
+        groupDirClaimedByAgent.set(pk, {
+          agentName: memberName,
+          mtimeMs: fs.existsSync(resolved) ? fs.statSync(resolved).mtimeMs : 0,
+          updatedAt: Date.now(),
+        });
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const tryRun = async (useNativeAgentFlag) => {
     const prompt = buildIncrementalPrompt(
       group,
@@ -1653,32 +3346,67 @@ async function runAgentReply(
       agentDef,
       reviewContext,
     );
-    const args = ['-p', prompt, '--output-format', 'stream-json', '--add-dir', groupFilesDir];
-    if (effectiveWorkspaceDir) {
-      args.push('--add-dir', effectiveWorkspaceDir);
-    }
-    if (useNativeAgentFlag) {
-      args.push('--agent', memberName);
-    }
-    if (memberState.conversationId) {
-      args.push('--conversation', memberState.conversationId);
-    }
-    args.push(...resolveModelAndEffortArgs(member.model, member.effort));
-    return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
+    return runAgyAcpTurn({
+      agyBin,
+      prompt,
+      cwd: effectiveWorkspaceDir || '',
+      addDirs,
+      agentName: useNativeAgentFlag ? memberName : '',
+      conversationId: memberState.conversationId || null,
+      model: member.model,
+      effort: member.effort,
+      signal,
+      isUnrestricted: () => Boolean(state.groups.find((x) => x.id === groupId)?.unrestrictedMode),
+      onActivity: (act) => {
+        if (act?.status) {
+          setGroupAgentActivity(groupId, sessionId, memberName, act.status, act.phase);
+        }
+      },
+      onProgressMessage: pushProgressMessage,
+      onToolFileTouched: recordGroupToolFileTouch,
+      onPermissionRequest: ({ toolCall, options }) => {
+        const { promise } = registerPermissionRequest({
+          scope: 'group',
+          groupId,
+          sessionId,
+          agentName: memberName,
+          toolCall,
+          options,
+          signal,
+        });
+        return promise;
+      },
+    });
   };
 
-  let res = await tryRun(!memberState.fallbackMode);
+  const circuit = checkCircuitBreaker(member.name, member.model);
+  let res = null;
+  let circuitBlocked = false;
+  if (signal && signal.aborted) {
+    res = { code: -1, timedOut: false, aborted: true, stdout: '', stderr: '已手动终止' };
+  } else if (circuit.open) {
+    circuitBlocked = true;
+  } else {
+    res = await tryRun(!memberState.fallbackMode);
 
-  if (res.code !== 0 && !memberState.fallbackMode && !memberState.conversationId) {
-    const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
     if (
-      combined.includes('agent') ||
-      combined.includes('unknown') ||
-      combined.includes('not found') ||
-      combined.includes('mainagent')
+      res.code !== 0 &&
+      !res.timedOut &&
+      !res.aborted &&
+      !memberState.fallbackMode &&
+      !memberState.conversationId
     ) {
-      memberState.fallbackMode = true;
-      res = await tryRun(false);
+      const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+      if (
+        combined.includes('agent') ||
+        combined.includes('unknown') ||
+        combined.includes('not found') ||
+        combined.includes('mainagent')
+      ) {
+        memberState.fallbackMode = true;
+        setGroupAgentActivity(groupId, sessionId, memberName, '正在切换兼容模式重试…', 'thinking');
+        res = await tryRun(false);
+      }
     }
   }
 
@@ -1691,14 +3419,25 @@ async function runAgentReply(
   if (!currentMember) return;
   const currentMemberState = getMemberSessionState(currentSession, memberName);
 
-  const parsed = parseAgyStreamJsonOutput(res.stdout) || parseAgyJsonOutput(res.stdout);
+  const parsed = res && res.code === 0 ? res : null;
   const now = Date.now();
   let dispatchedTargets = [];
   let dispatchTargetMsgIndex = 0;
   let pushedMsgCount = 0;
   const reviewWakeups = [];
+  const abortedByUser = Boolean(res?.aborted);
+  const hasAskQuestion = Boolean(parsed?.askQuestion?.questions?.length > 0);
+  const turnSucceeded = Boolean(
+    !circuitBlocked &&
+      !abortedByUser &&
+      res &&
+      res.code === 0 &&
+      parsed &&
+      (typeof parsed.response === 'string' || hasAskQuestion),
+  );
 
-  if (res.code === 0 && parsed && typeof parsed.response === 'string') {
+  if (turnSucceeded) {
+    recordAgentSuccess(currentMember.name, currentMember.model);
     if (parsed.conversation_id) {
       currentMemberState.conversationId = parsed.conversation_id;
     }
@@ -1708,9 +3447,48 @@ async function runAgentReply(
     currentMemberState.seenGroupFormatVersion = GROUP_FORMAT_VERSION;
     currentMemberState.seenWorkspaceDir = effectiveWorkspaceDir;
 
-    // 1. Sync any files written directly into groupFilesDir by the agent
-    const diskAdded = syncExternalFilesFromDisk(currentGroup, currentMember.name, beforeMtimes);
+    // 1. Sync any files written directly into groupFilesDir by THIS agent
+    const diskAdded = syncExternalFilesFromDisk(
+      currentGroup,
+      currentMember.name,
+      beforeMtimes,
+      thisTurnTouchedGroupFiles,
+    );
 
+    if (hasAskQuestion) {
+      const questionnaire = buildQuestionnairePayload(
+        parsed.askQuestion.questions,
+        parsed.textBeforeAsk || '',
+        currentMember.name,
+        false,
+      );
+      const attachments = diskAdded
+        .filter((f) => !isImageFile(f.name))
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          summary: f.summary,
+          size: f.size,
+          uploader: f.uploader,
+        }));
+      const msgId = `m_${now}_${Math.random().toString(36).slice(2, 8)}`;
+      currentSession.messages.push({
+        id: msgId,
+        role: 'agent',
+        sender: currentMember.name,
+        senderIsAdmin: Boolean(currentMember.isAdmin),
+        avatarText: currentMember.avatarText,
+        avatarColor: currentMember.avatarColor,
+        text: (parsed.textBeforeAsk || '').trim(),
+        questionnaire,
+        images: [],
+        attachments,
+        timestamp: now,
+        error: false,
+      });
+      pushedMsgCount = 1;
+      currentMemberState.lastSeenMsgIndex = targetMessageIndex;
+    } else {
     // 2. Extract <group_file ...>...</group_file> blocks from the agent's reply
     const { cleanedText, extractedFiles } = extractGroupFileBlocks(parsed.response);
     const savedFromBlocks = extractedFiles.map((ef) =>
@@ -1820,13 +3598,17 @@ async function runAgentReply(
     }));
 
     if (orderedSegments.length === 0) {
-      orderedSegments.push({
-        type: 'text',
-        text:
-          attachments.length > 0
-            ? `已将详细说明整理到群文件（${attachments.map((a) => a.name).join('、')}）。`
-            : '（无文本回复）',
-      });
+      if (attachments.length > 0) {
+        orderedSegments.push({
+          type: 'text',
+          text: `已将详细说明整理到群文件（${attachments.map((a) => a.name).join('、')}）。`,
+        });
+      } else if (progressPushedCount === 0) {
+        orderedSegments.push({
+          type: 'text',
+          text: '（无文本回复）',
+        });
+      }
     }
 
     let lastTextIdx = -1;
@@ -1941,12 +3723,18 @@ async function runAgentReply(
         }
       }
     }
-  } else {
-    const errMsg =
-      (parsed && (parsed.error || parsed.message)) ||
-      res.stderr.trim() ||
-      res.stdout.trim() ||
-      `agy 进程退出，错误码 ${res.code}`;
+    }
+  } else if (abortedByUser) {
+    currentSession.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'system',
+      sender: 'system',
+      text: `已终止 ${currentMember.name} 的当前工作`,
+      timestamp: now,
+    });
+    pushedMsgCount = 1;
+  } else if (circuitBlocked) {
+    const waitSec = Math.max(1, Math.ceil(circuit.remainingMs / 1000));
     currentSession.messages.push({
       id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
       role: 'agent',
@@ -1954,7 +3742,29 @@ async function runAgentReply(
       senderIsAdmin: Boolean(currentMember.isAdmin),
       avatarText: currentMember.avatarText,
       avatarColor: currentMember.avatarColor,
-      text: `[调用失败] ${errMsg}`,
+      text: `[已熔断] 该成员连续失败 ${circuit.consecutiveFailures} 次，暂停调用，请在 ${waitSec} 秒后重试（或切换模型后立即重试）`,
+      timestamp: now,
+      error: true,
+    });
+    pushedMsgCount = 1;
+  } else {
+    const cb = recordAgentFailure(currentMember.name, currentMember.model);
+    const errMsg =
+      (parsed && (parsed.error || parsed.message)) ||
+      (res?.stderr || '').trim() ||
+      (res?.stdout || '').trim() ||
+      `agy 进程退出，错误码 ${res?.code}`;
+    const cbNote = cb.opened
+      ? `\n（已连续失败 ${cb.consecutiveFailures} 次，已触发熔断冷却 ${Math.round(cb.cooldownMs / 1000)} 秒）`
+      : '';
+    currentSession.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: currentMember.name,
+      senderIsAdmin: Boolean(currentMember.isAdmin),
+      avatarText: currentMember.avatarText,
+      avatarColor: currentMember.avatarColor,
+      text: `[调用失败] ${errMsg}${cbNote}`,
       timestamp: now,
       error: true,
     });
@@ -1962,7 +3772,7 @@ async function runAgentReply(
   }
 
   // Check if this member's reply fulfills an active assignment-review relationship.
-  // ONLY when such a relationship exists does the assigning admin get woken up to review!
+  // ONLY when such a relationship exists AND all assignees succeeded does the assigning admin get woken up!
   const remainingBatches = [];
   for (const batch of currentSession.pendingReviews) {
     const batchMinIndex = Number(batch.dispatchMsgIndex) || 0;
@@ -1975,10 +3785,28 @@ async function runAgentReply(
       continue;
     }
     const nextPending = batch.pendingAssignees.filter((n) => n !== currentMember.name);
+    const prevFailed = Array.isArray(batch.failedAssignees) ? batch.failedAssignees : [];
+    const nextFailed =
+      !turnSucceeded && !prevFailed.includes(currentMember.name)
+        ? [...prevFailed, currentMember.name]
+        : prevFailed;
     if (nextPending.length > 0) {
-      remainingBatches.push({ ...batch, pendingAssignees: nextPending });
+      remainingBatches.push({
+        ...batch,
+        pendingAssignees: nextPending,
+        failedAssignees: nextFailed,
+      });
+    } else if (nextFailed.length > 0) {
+      currentSession.messages.push({
+        id: `m_${now + pushedMsgCount + 1}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `派发成员（${nextFailed.join('、')}）调用失败，已跳过自动唤醒管理员（${batch.adminName}）验收，避免故障连锁触发`,
+        timestamp: now + pushedMsgCount + 1,
+      });
+      pushedMsgCount += 1;
     } else {
-      // All assignees for this admin's dispatch batch have replied -> consume batch & wake admin
+      // All assignees for this admin's dispatch batch succeeded -> consume batch & wake admin
       const adminMember = currentGroup.members.find(
         (m) => m.name === batch.adminName && m.isAdmin && m.name !== currentMember.name,
       );
@@ -2006,7 +3834,14 @@ async function runAgentReply(
   const pSet = getPendingSet(currentGroup.id, currentSession.id);
   for (const target of dispatchedTargets) {
     pSet.add(target.name);
-    enqueueForAgent(currentGroup.id, currentSession.id, target.name, () =>
+    setGroupAgentActivity(
+      currentGroup.id,
+      currentSession.id,
+      target.name,
+      '收到分派任务，正在准备…',
+      'thinking',
+    );
+    enqueueForAgent(currentGroup.id, currentSession.id, target.name, (sig) =>
       runAgentReply(
         currentGroup.id,
         currentSession.id,
@@ -2014,12 +3849,20 @@ async function runAgentReply(
         dispatchTargetMsgIndex,
         dispatchDepth + 1,
         null,
+        sig,
       ),
     );
   }
   for (const rw of reviewWakeups) {
     pSet.add(rw.adminName);
-    enqueueForAgent(currentGroup.id, currentSession.id, rw.adminName, () =>
+    setGroupAgentActivity(
+      currentGroup.id,
+      currentSession.id,
+      rw.adminName,
+      `正在验收 ${rw.assignees.join('、')} 的成果…`,
+      'thinking',
+    );
+    enqueueForAgent(currentGroup.id, currentSession.id, rw.adminName, (sig) =>
       runAgentReply(
         currentGroup.id,
         currentSession.id,
@@ -2029,6 +3872,7 @@ async function runAgentReply(
         {
           assignees: rw.assignees,
         },
+        sig,
       ),
     );
   }
@@ -2080,6 +3924,293 @@ function extractPathFromToolParams(params) {
     }
   }
   return null;
+}
+
+function truncateInline(str, maxLen = 28) {
+  const clean = String(str || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? clean.slice(0, maxLen - 1) + '…' : clean;
+}
+
+function shortTargetName(rawPath) {
+  const s = String(rawPath || '').trim().replace(/^["']|["']$/g, '');
+  if (!s) return '';
+  const cleaned = s.replace(/[\\/]+$/, '');
+  if (!cleaned) return s;
+  const base = path.basename(cleaned);
+  return truncateInline(base || cleaned, 28);
+}
+
+function getToolParam(params, keys) {
+  if (!params || typeof params !== 'object') return '';
+  for (const k of keys) {
+    if (typeof params[k] === 'string' && params[k].trim()) {
+      return params[k].trim();
+    }
+  }
+  return '';
+}
+
+function describeToolActivity(rawToolName, params) {
+  const name = String(rawToolName || '').trim().toLowerCase();
+  if (!name) {
+    return { active: '正在调用工具…', done: '工具执行完成，正在思考…' };
+  }
+
+  if (name === 'update_focus') {
+    const focus = truncateInline(getToolParam(params, ['focus', 'Focus']), 36);
+    const label = focus ? `正在${focus}` : '正在思考…';
+    return { active: label, done: label };
+  }
+
+  if (
+    name === 'read_file' ||
+    name === 'view_file' ||
+    name === 'view_file_outline' ||
+    name === 'view_code_item'
+  ) {
+    const target = shortTargetName(
+      getToolParam(params, ['Path', 'AbsolutePath', 'path', 'file_path', 'filePath', 'target_file']),
+    );
+    return {
+      active: target ? `正在读取 ${target}` : '正在读取文件',
+      done: target ? `已读取 ${target}，正在分析…` : '已读取文件，正在分析…',
+    };
+  }
+
+  if (name === 'write_file' || name === 'write_to_file') {
+    const target = shortTargetName(
+      getToolParam(params, ['Path', 'TargetFile', 'path', 'file_path', 'filePath']),
+    );
+    return {
+      active: target ? `正在写入 ${target}` : '正在写入文件',
+      done: target ? `已写入 ${target}，正在继续…` : '已写入文件，正在继续…',
+    };
+  }
+
+  if (
+    name === 'edit_file' ||
+    name === 'replace_file_content' ||
+    name === 'multi_replace_file_content' ||
+    name === 'sed_file' ||
+    name === 'notebook_edit'
+  ) {
+    const target = shortTargetName(
+      getToolParam(params, ['Path', 'TargetFile', 'path', 'file_path', 'filePath']),
+    );
+    return {
+      active: target ? `正在编辑 ${target}` : '正在编辑文件',
+      done: target ? `已编辑 ${target}，正在继续…` : '已编辑文件，正在继续…',
+    };
+  }
+
+  if (name === 'list_dir' || name === 'ls') {
+    const target = shortTargetName(
+      getToolParam(params, ['DirectoryPath', 'Path', 'directory_path', 'path']),
+    );
+    return {
+      active: target ? `正在查看目录 ${target}` : '正在查看目录',
+      done: target ? `已查看目录 ${target}，正在分析…` : '已查看目录，正在分析…',
+    };
+  }
+
+  if (name === 'find_by_name' || name === 'glob') {
+    const pattern = truncateInline(
+      getToolParam(params, ['Pattern', 'pattern', 'SearchDirectory', 'Path']),
+      24,
+    );
+    return {
+      active: pattern ? `正在查找文件 ${pattern}` : '正在查找文件',
+      done: '已查找文件，正在分析…',
+    };
+  }
+
+  if (name === 'grep_search' || name === 'grep' || name === 'codebase_search') {
+    const q = truncateInline(getToolParam(params, ['Query', 'query', 'Pattern', 'pattern']), 24);
+    return {
+      active: q ? `正在搜索「${q}」` : '正在搜索代码',
+      done: q ? `已搜索「${q}」，正在分析…` : '已搜索代码，正在分析…',
+    };
+  }
+
+  if (name === 'run_command' || name === 'bash' || name === 'shell') {
+    const summary = truncateInline(
+      getToolParam(params, ['toolSummary', 'ToolSummary', 'description']),
+      26,
+    );
+    if (summary) {
+      return {
+        active: `正在执行：${summary}`,
+        done: `已执行「${summary}」，正在分析…`,
+      };
+    }
+    const cmd = truncateInline(getToolParam(params, ['CommandLine', 'command', 'cmd']), 24);
+    return {
+      active: cmd ? `正在运行 ${cmd}` : '正在执行命令',
+      done: '命令执行完成，正在分析结果…',
+    };
+  }
+
+  if (name === 'command_status') {
+    return { active: '正在查看命令输出', done: '已查看命令输出，正在分析…' };
+  }
+  if (name === 'send_command_input') {
+    return { active: '正在向终端发送输入', done: '已发送输入，正在等待结果…' };
+  }
+  if (name === 'manage_task') {
+    return { active: '正在查看后台任务', done: '已查看后台任务，正在继续…' };
+  }
+  if (name === 'notebook_execution') {
+    return { active: '正在运行 Notebook', done: 'Notebook 执行完成，正在分析…' };
+  }
+
+  if (name === 'search_web' || name === 'web_search') {
+    const q = truncateInline(getToolParam(params, ['query', 'Query']), 24);
+    return {
+      active: q ? `正在联网搜索「${q}」` : '正在联网搜索',
+      done: q ? `已搜索「${q}」，正在整理…` : '联网搜索完成，正在整理…',
+    };
+  }
+
+  if (name === 'read_url_content' || name === 'web_fetch') {
+    const url = getToolParam(params, ['Url', 'url']);
+    let host = '';
+    try {
+      if (url) host = new URL(url).hostname;
+    } catch {
+      host = truncateInline(url, 24);
+    }
+    return {
+      active: host ? `正在读取网页 ${host}` : '正在读取网页',
+      done: host ? `已读取 ${host}，正在分析…` : '已读取网页，正在分析…',
+    };
+  }
+
+  if (name === 'browser_subagent' || name.startsWith('browser_') || name.includes('_browser_')) {
+    const url = getToolParam(params, ['Url', 'url']);
+    let host = '';
+    try {
+      if (url) host = new URL(url).hostname;
+    } catch {
+      host = truncateInline(url, 24);
+    }
+    return {
+      active: host ? `正在浏览网页 ${host}` : '正在操作浏览器',
+      done: '浏览器操作完成，正在分析…',
+    };
+  }
+
+  if (name === 'generate_image') {
+    const prompt = truncateInline(getToolParam(params, ['Prompt', 'prompt', 'ImageName']), 22);
+    return {
+      active: prompt ? `正在生成图片：${prompt}` : '正在生成图片',
+      done: '图片已生成，正在整理回复…',
+    };
+  }
+
+  if (name === 'invoke_subagent') {
+    const role = truncateInline(getToolParam(params, ['Role', 'role', 'TypeName', 'type_name']), 24);
+    return {
+      active: role ? `正在委派子任务（${role}）` : '正在委派子任务',
+      done: role ? `子任务（${role}）已完成，正在汇总…` : '子任务已完成，正在汇总…',
+    };
+  }
+
+  if (name === 'run_workflow') {
+    const desc = truncateInline(getToolParam(params, ['Description', 'description']), 24);
+    return {
+      active: desc ? `正在执行工作流：${desc}` : '正在执行工作流',
+      done: '工作流执行完成，正在汇总…',
+    };
+  }
+
+  if (name === 'call_mcp_tool') {
+    const tName = truncateInline(getToolParam(params, ['ToolName', 'tool_name', 'name']), 24);
+    return {
+      active: tName ? `正在调用 ${tName}` : '正在调用 MCP 工具',
+      done: tName ? `已调用 ${tName}，正在分析…` : '已调用工具，正在分析…',
+    };
+  }
+
+  if (name === 'read_resource' || name === 'list_resources') {
+    return { active: '正在读取外部资源', done: '已读取资源，正在分析…' };
+  }
+
+  if (name === 'wait' || name === 'wait_5_seconds') {
+    return { active: '正在等待任务完成…', done: '等待结束，正在继续…' };
+  }
+
+  const label = truncateInline(rawToolName, 24);
+  return {
+    active: `正在调用 ${label}`,
+    done: `已调用 ${label}，正在分析…`,
+  };
+}
+
+function extractActivityFromStreamEvent(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+
+  if (obj.event === 'init') {
+    return { status: '正在思考…', phase: 'thinking' };
+  }
+
+  if (obj.event === 'step_update' && obj.step_update) {
+    const su = obj.step_update;
+    const stepType = String(su.step_type || '').toLowerCase();
+    const stepState = String(su.state || '').toUpperCase();
+
+    if (stepType === 'user_input') {
+      return { status: '正在理解消息并思考…', phase: 'thinking' };
+    }
+
+    if (stepType === 'thinking' || stepType === 'thought' || stepType === 'reasoning') {
+      return { status: '正在深度思考…', phase: 'thinking' };
+    }
+
+    if (stepType === 'tool') {
+      const toolName = su.tool_name || su.tool_info?.name || '';
+      const params = su.tool_info?.parameters || su.parameters || null;
+      const desc = describeToolActivity(toolName, params);
+      if (stepState === 'DONE' || stepState === 'COMPLETED') {
+        return { status: desc.done, phase: 'thinking' };
+      }
+      return { status: desc.active, phase: 'tool' };
+    }
+
+    if (stepType === 'agent_response') {
+      if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+        return { status: '正在撰写回复…', phase: 'writing' };
+      }
+      if (stepState === 'ACTIVE' || stepState === 'RUNNING') {
+        return { status: '正在思考…', phase: 'thinking' };
+      }
+      if (stepState === 'DONE') {
+        return { status: '正在准备下一步…', phase: 'thinking' };
+      }
+    }
+
+    if (stepType === 'subagent' || stepType === 'workflow') {
+      return { status: '正在执行子任务…', phase: 'tool' };
+    }
+  }
+
+  if (obj.event === 'result') {
+    return { status: '正在整理回复…', phase: 'writing' };
+  }
+
+  return null;
+}
+
+function parseActivityFromStreamLine(rawLine) {
+  const line = String(rawLine || '').trim();
+  if (!line.startsWith('{') || !line.endsWith('}')) return null;
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  return extractActivityFromStreamEvent(obj);
 }
 
 function parseAgyStreamJsonOutput(stdout) {
@@ -2291,6 +4422,30 @@ function buildDmPrompt(dm, session, userText, includeFallbackSystemPrompt, agent
     lines.push(`以下是你的角色设定，请严格遵守：\n${agentDef.body}\n---`);
   }
 
+  if (session.seededForkTranscript && session.seededForkTranscript.trim()) {
+    const srcTitle = session.forkedFromTitle || '原会话';
+    if (session.seededAnnouncement && session.seededAnnouncement.trim()) {
+      const srcName = session.sourceGroupName || '群聊';
+      lines.push(
+        `【群公告 / 项目级 AGENTS.md（来自群聊「${srcName}」）】\n${session.seededAnnouncement.trim()}\n---`,
+      );
+    }
+    if (session.seededGroupTranscript && session.seededGroupTranscript.trim()) {
+      const srcName = session.sourceGroupName || '群聊';
+      lines.push(
+        `【原群聊历史聊天记录（来自群聊「${srcName}」，供参考）】\n${session.seededGroupTranscript.trim()}\n---`,
+      );
+    }
+    lines.push(
+      `【分叉前的历史对话记录（来自会话「${srcTitle}」，请在此基础上无缝继续）】\n${session.seededForkTranscript.trim()}\n---`,
+    );
+    if (session.seededGroupFilesNote && session.seededGroupFilesNote.trim()) {
+      lines.push(`${session.seededGroupFilesNote.trim()}\n---`);
+    }
+    lines.push(`以下是用户在分叉点之后发送的新消息：\n\n${userText}`);
+    return lines.join('\n\n');
+  }
+
   if (session.mode === 'from_group') {
     const srcName = session.sourceGroupName || '群聊';
     if (session.seededAnnouncement && session.seededAnnouncement.trim()) {
@@ -2320,7 +4475,7 @@ function buildDmPrompt(dm, session, userText, includeFallbackSystemPrompt, agent
   return lines.join('\n\n');
 }
 
-async function runDmReply(dmId, sessionId, userText) {
+async function runDmReply(dmId, sessionId, userText, signal = null) {
   const dm = (state.dms || []).find((d) => d.id === dmId);
   if (!dm) return;
   const session = (dm.sessions || []).find((s) => s.id === sessionId);
@@ -2346,37 +4501,106 @@ async function runDmReply(dmId, sessionId, userText) {
     }
   }
 
-  if (session.model && !cachedModels) {
-    await fetchAvailableModels(false).catch(() => {});
-  }
-  const tryRun = async (useNativeAgentFlag) => {
-    const prompt = buildDmPrompt(dm, session, userText, !useNativeAgentFlag, agentDef);
-    const args = ['-p', prompt, '--output-format', 'stream-json'];
-    for (const d of extraDirs) {
-      args.push('--add-dir', d);
+  let dmProgressPushedCount = 0;
+  const pushDmProgressMessage = (rawProgressText) => {
+    const d = (state.dms || []).find((x) => x.id === dmId);
+    const s = d?.sessions?.find((x) => x.id === sessionId);
+    if (!d || !s) return;
+    const segs = parseOrderedReplySegments(rawProgressText, sessionFilesDir, effectiveWorkspaceDir);
+    const nowTs = Date.now();
+    let added = 0;
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg.type === 'text' && seg.text.trim()) {
+        s.messages.push({
+          id: `m_${nowTs + i}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'agent',
+          sender: d.agentName,
+          avatarText: d.avatarText,
+          avatarColor: d.avatarColor,
+          text: seg.text,
+          isProgress: true,
+          images: [],
+          attachments: [],
+          timestamp: nowTs + i,
+          error: false,
+        });
+        added++;
+      }
     }
-    if (useNativeAgentFlag) {
-      args.push('--agent', dm.agentName);
+    if (added > 0) {
+      dmProgressPushedCount += added;
+      s.updatedAt = nowTs;
+      d.updatedAt = nowTs;
+      if (state.activeChatType !== 'dm' || state.activeDmId !== d.id) {
+        d.unreadCount = (d.unreadCount || 0) + added;
+      }
+      saveState();
     }
-    if (session.conversationId) {
-      args.push('--conversation', session.conversationId);
-    }
-    args.push(...resolveModelAndEffortArgs(session.model, session.effort));
-    return execAgy(agyBin, args, { cwd: effectiveWorkspaceDir || undefined });
   };
 
-  let res = await tryRun(!session.fallbackMode);
+  const tryRun = async (useNativeAgentFlag) => {
+    const prompt = buildDmPrompt(dm, session, userText, !useNativeAgentFlag, agentDef);
+    return runAgyAcpTurn({
+      agyBin,
+      prompt,
+      cwd: effectiveWorkspaceDir || '',
+      addDirs: extraDirs,
+      agentName: useNativeAgentFlag ? dm.agentName : '',
+      conversationId: session.conversationId || null,
+      model: session.model,
+      effort: session.effort,
+      signal,
+      isUnrestricted: () => Boolean((state.dms || []).find((x) => x.id === dmId)?.unrestrictedMode),
+      onActivity: (act) => {
+        if (act?.status) {
+          setDmSessionActivity(dmId, sessionId, act.status, act.phase);
+        }
+      },
+      onProgressMessage: pushDmProgressMessage,
+      onPermissionRequest: ({ toolCall, options }) => {
+        const { promise } = registerPermissionRequest({
+          scope: 'dm',
+          dmId,
+          sessionId,
+          agentName: dm.agentName,
+          toolCall,
+          options,
+          signal,
+        });
+        return promise;
+      },
+    });
+  };
 
-  if (res.code !== 0 && !session.fallbackMode && !session.conversationId) {
-    const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+  const circuit = checkCircuitBreaker(dm.agentName, session.model);
+  let res = null;
+  let circuitBlocked = false;
+  if (signal && signal.aborted) {
+    res = { code: -1, timedOut: false, aborted: true, stdout: '', stderr: '已手动终止' };
+  } else if (circuit.open) {
+    circuitBlocked = true;
+  } else {
+    res = await tryRun(!session.fallbackMode);
+
     if (
-      combined.includes('agent') ||
-      combined.includes('unknown') ||
-      combined.includes('not found') ||
-      combined.includes('mainagent')
+      res.code !== 0 &&
+      !res.timedOut &&
+      !res.aborted &&
+      !session.fallbackMode &&
+      !session.conversationId
     ) {
-      session.fallbackMode = true;
-      res = await tryRun(false);
+      const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
+      if (
+        combined.includes('agent') ||
+        combined.includes('unknown') ||
+        combined.includes('not found') ||
+        combined.includes('mainagent')
+      ) {
+        session.fallbackMode = true;
+        setDmSessionActivity(dmId, sessionId, '正在切换兼容模式重试…', 'thinking');
+        res = await tryRun(false);
+      }
     }
   }
 
@@ -2385,15 +4609,47 @@ async function runDmReply(dmId, sessionId, userText) {
   const currentSession = (currentDm.sessions || []).find((s) => s.id === sessionId);
   if (!currentSession) return;
 
-  const parsed = parseAgyStreamJsonOutput(res.stdout);
+  const parsed = res && res.code === 0 ? res : null;
   const now = Date.now();
+  const abortedByUser = Boolean(res?.aborted);
+  const hasDmAskQuestion = Boolean(parsed?.askQuestion?.questions?.length > 0);
+  const turnSucceeded = Boolean(
+    !circuitBlocked &&
+      !abortedByUser &&
+      res &&
+      res.code === 0 &&
+      parsed &&
+      (typeof parsed.response === 'string' || hasDmAskQuestion),
+  );
 
-  if (res.code === 0 && parsed && typeof parsed.response === 'string') {
+  if (turnSucceeded) {
+    recordAgentSuccess(currentDm.agentName, currentSession.model);
     if (parsed.conversation_id) {
       currentSession.conversationId = parsed.conversation_id;
     }
     currentSession.seenWorkspaceDir = effectiveWorkspaceDir;
 
+    if (hasDmAskQuestion) {
+      const questionnaire = buildQuestionnairePayload(
+        parsed.askQuestion.questions,
+        parsed.textBeforeAsk || '',
+        currentDm.agentName,
+        true,
+      );
+      currentSession.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'agent',
+        sender: currentDm.agentName,
+        avatarText: currentDm.avatarText,
+        avatarColor: currentDm.avatarColor,
+        text: (parsed.textBeforeAsk || '').trim(),
+        questionnaire,
+        images: [],
+        attachments: [],
+        timestamp: now,
+        error: false,
+      });
+    } else {
     const turnCreatedFiles = [];
     const seenKeys = new Set();
     const recordTurnFile = (fp, toolName) => {
@@ -2441,7 +4697,7 @@ async function runDmReply(dmId, sessionId, userText) {
     }
 
     // 4. Any local file:/// links mentioned in response created/modified AFTER turn started
-    for (const fp of extractFileLinksFromResponse(parsed.response)) {
+    for (const fp of extractFileLinksFromResponse(parsed.fullResponse || parsed.response)) {
       try {
         const resolved = path.resolve(fp);
         if (fs.existsSync(resolved)) {
@@ -2505,10 +4761,11 @@ async function runDmReply(dmId, sessionId, userText) {
 
     const finalDmSegments = [...extraDmImages, ...dmOrderedSegments];
     if (finalDmSegments.length === 0) {
-      finalDmSegments.push({
-        type: 'text',
-        text: parsed.response.trim() || '（无文本回复）',
-      });
+      if (parsed.response.trim()) {
+        finalDmSegments.push({ type: 'text', text: parsed.response.trim() });
+      } else if (dmProgressPushedCount === 0 && nonImageAttachments.length === 0) {
+        finalDmSegments.push({ type: 'text', text: '（无文本回复）' });
+      }
     }
     let lastDmTextIdx = -1;
     for (let i = finalDmSegments.length - 1; i >= 0; i--) {
@@ -2564,19 +4821,44 @@ async function runDmReply(dmId, sessionId, userText) {
         });
       }
     }
-  } else {
-    const errMsg =
-      (parsed && parsed.error) ||
-      res.stderr.trim() ||
-      res.stdout.trim() ||
-      `agy 进程退出，错误码 ${res.code}`;
+    }
+  } else if (abortedByUser) {
+    currentSession.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'system',
+      sender: 'system',
+      text: `已终止 ${currentDm.agentName} 的当前工作`,
+      timestamp: now,
+    });
+  } else if (circuitBlocked) {
+    const waitSec = Math.max(1, Math.ceil(circuit.remainingMs / 1000));
     currentSession.messages.push({
       id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
       role: 'agent',
       sender: currentDm.agentName,
       avatarText: currentDm.avatarText,
       avatarColor: currentDm.avatarColor,
-      text: `[调用失败] ${errMsg}`,
+      text: `[已熔断] 连续失败 ${circuit.consecutiveFailures} 次，暂停调用，请在 ${waitSec} 秒后重试（或切换模型后立即重试）`,
+      timestamp: now,
+      error: true,
+    });
+  } else {
+    const cb = recordAgentFailure(currentDm.agentName, currentSession.model);
+    const errMsg =
+      (parsed && parsed.error) ||
+      (res?.stderr || '').trim() ||
+      (res?.stdout || '').trim() ||
+      `agy 进程退出，错误码 ${res?.code}`;
+    const cbNote = cb.opened
+      ? `\n（已连续失败 ${cb.consecutiveFailures} 次，已触发熔断冷却 ${Math.round(cb.cooldownMs / 1000)} 秒）`
+      : '';
+    currentSession.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'agent',
+      sender: currentDm.agentName,
+      avatarText: currentDm.avatarText,
+      avatarColor: currentDm.avatarColor,
+      text: `[调用失败] ${errMsg}${cbNote}`,
       timestamp: now,
       error: true,
     });
@@ -2646,11 +4928,16 @@ function summarizeGroup(g) {
             : lastMsg.text;
       preview = `我: ${body}`;
     } else {
-      const body = hasImages && !lastMsg.text ? '[图片]' : lastMsg.text;
+      const body = lastMsg.questionnaire
+        ? `[${lastMsg.questionnaire.sourceLabel || '群问卷'}] ${lastMsg.questionnaire.title}`
+        : hasImages && !lastMsg.text
+          ? '[图片]'
+          : lastMsg.text;
       preview = `${lastMsg.sender}: ${body}`;
     }
   }
   const pending = getGroupPendingAgents(g.id);
+  const pendingActivities = getGroupPendingActivities(g.id);
   return {
     type: 'group',
     id: g.id,
@@ -2661,6 +4948,7 @@ function summarizeGroup(g) {
     unreadCount: g.unreadCount || 0,
     lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
     pendingAgents: pending,
+    pendingActivities,
     avatars: [
       { name: '', avatarText: '我', avatarColor: '#07c160' },
       ...g.members.slice(0, 8).map((m) => ({
@@ -2695,7 +4983,11 @@ function summarizeDm(d) {
             : '');
       preview = `我: ${body}`;
     } else {
-      preview = hasImages && !lastMsg.text ? '[图片]' : lastMsg.text;
+      preview = lastMsg.questionnaire
+        ? `[${lastMsg.questionnaire.sourceLabel || '确认问卷'}] ${lastMsg.questionnaire.title}`
+        : hasImages && !lastMsg.text
+          ? '[图片]'
+          : lastMsg.text;
     }
   }
   return {
@@ -2708,6 +5000,7 @@ function summarizeDm(d) {
     unreadCount: d.unreadCount || 0,
     lastPreview: preview.replace(/\s+/g, ' ').slice(0, 60),
     isPending: isDmPending(d.id),
+    pendingActivity: getDmPendingActivity(d.id),
     sessionCount: (d.sessions || []).length,
   };
 }
@@ -2770,6 +5063,7 @@ function getPublicState() {
         messageCount: (s.messages || []).filter((m) => m.role !== 'system').length,
         fileCount: (s.files || []).filter((f) => f.path && fs.existsSync(f.path)).length,
         isPending: isDmSessionPending(activeDmObj.id, s.id),
+        pendingActivity: getDmSessionPendingActivity(activeDmObj.id, s.id),
       }));
 
     activeDmPublic = {
@@ -2778,6 +5072,7 @@ function getPublicState() {
       description: activeDmObj.description || '',
       ...applyAvatarOverride(activeDmObj.agentName, activeDmObj.avatarText, activeDmObj.avatarColor),
       source: activeDmObj.source || 'global',
+      unrestrictedMode: Boolean(activeDmObj.unrestrictedMode),
       filePath: scannedMap.get(activeDmObj.agentName)?.filePath || '',
       activeSessionId: activeSession.id,
       sessions: sortedSessions,
@@ -2808,6 +5103,8 @@ function getPublicState() {
           updatedAt: f.updatedAt || f.uploadedAt || f.createdAt,
         })),
         isPending: isDmSessionPending(activeDmObj.id, activeSession.id),
+        pendingActivity: getDmSessionPendingActivity(activeDmObj.id, activeSession.id),
+        pendingPermissions: getPendingPermissionsForDmSession(activeDmObj.id, activeSession.id),
       },
     };
   }
@@ -2822,6 +5119,7 @@ function getPublicState() {
       updatedAt: s.updatedAt,
       messageCount: (s.messages || []).filter((m) => m.role !== 'system').length,
       pendingAgents: Array.from(getPendingSet(activeGroup.id, s.id)),
+      pendingActivities: getGroupSessionPendingActivities(activeGroup.id, s.id),
     }));
 
   return {
@@ -2829,12 +5127,14 @@ function getPublicState() {
     activeChatId: activeChatType === 'dm' ? activeDmObj.id : activeGroup.id,
     activeGroupId: activeGroup.id,
     activeDmId: activeDmObj ? activeDmObj.id : state.activeDmId || null,
+    defaultUnrestrictedMode: Boolean(state.defaultUnrestrictedMode),
     chatList,
     groups: sortedGroups,
     activeGroup: {
       id: activeGroup.id,
       name: activeGroup.name,
       workspaceDir: activeGroup.workspaceDir || '',
+      unrestrictedMode: Boolean(activeGroup.unrestrictedMode),
       announcement: activeGroup.announcement || '',
       activeSessionId: activeGroupSession.id,
       sessions: sortedGroupSessions,
@@ -2859,11 +5159,16 @@ function getPublicState() {
         uploadedAt: f.uploadedAt,
       })),
       pendingAgents: Array.from(getPendingSet(activeGroup.id, activeGroupSession.id)),
+      pendingActivities: getGroupSessionPendingActivities(activeGroup.id, activeGroupSession.id),
+      pendingPermissions: getPendingPermissionsForGroupSession(activeGroup.id, activeGroupSession.id),
     },
     activeDm: activeDmPublic,
     hasAnyPending: hasAnyPending(),
     availableAgents,
     agentAvatars: getPublicAgentAvatars(),
+    agentModels: state.agentModels || {},
+    availableModels: Array.isArray(cachedModels) ? cachedModels : [],
+    modelsUpdatedAt: cachedModelsAt || 0,
     avatarColors: AVATAR_COLORS,
     agentsDir: path.join(os.homedir(), '.gemini', 'config', 'agents'),
     defaultWorkspaceDir: process.cwd(),
@@ -2958,6 +5263,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           name: { type: 'string' },
           workspaceDir: { type: 'string' },
         },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_rename_group',
+      title: 'Rename group chat',
+      description: 'Internal app tool to rename an existing group chat.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          name: { type: 'string' },
+        },
+        required: ['name'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -3353,6 +5672,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       _meta: { ui: { visibility: ['app'] } },
     },
     {
+      name: 'gc_stop_agent',
+      title: 'Stop a running agent task in group or DM',
+      description: 'Internal app tool to terminate an actively running or queued agent turn.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          agentName: { type: 'string' },
+        },
+        required: ['scope'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
       name: 'gc_group_create_session',
       title: 'Create a new session in a group chat',
       description: 'Internal app tool to create and switch to a new isolated conversation session inside a group chat.',
@@ -3362,6 +5698,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           groupId: { type: 'string' },
           title: { type: 'string' },
         },
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_fork_session',
+      title: 'Fork a group or DM conversation session from a specific message',
+      description: 'Internal app tool to create a new isolated branch session seeded with history up to the selected message.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          messageId: { type: 'string' },
+        },
+        required: ['scope', 'messageId'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -3427,6 +5780,66 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'gc_submit_questionnaire',
+      title: 'Submit group or DM questionnaire',
+      description: 'Internal app tool to submit answers (or skip) an interactive questionnaire sent by an agent and resume the agent turn.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          sessionId: { type: 'string' },
+          messageId: { type: 'string' },
+          questionnaireId: { type: 'string' },
+          skipped: { type: 'boolean' },
+          answers: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                questionIndex: { type: 'number' },
+                selected: { type: 'array', items: { type: 'string' } },
+                customText: { type: 'string' },
+              },
+            },
+          },
+        },
+        required: ['messageId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_respond_permission',
+      title: 'Respond to an agent tool permission request',
+      description: 'Internal app tool to allow or deny a pending ACP tool permission request.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          permId: { type: 'string' },
+          optionId: { type: 'string' },
+        },
+        required: ['permId', 'optionId'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_set_unrestricted_mode',
+      title: 'Toggle unrestricted mode (auto-approve all permission requests)',
+      description: 'Internal app tool to enable or disable unrestricted mode for a group or DM.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          scope: { type: 'string', enum: ['group', 'dm'] },
+          groupId: { type: 'string' },
+          dmId: { type: 'string' },
+          enabled: { type: 'boolean' },
+        },
+        required: ['enabled'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ],
 }));
 
@@ -3457,13 +5870,62 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const rawName = String(args.name || '').trim();
     const workspaceDir = validateWorkspaceDir(args.workspaceDir || '');
     const defaultName = `群聊 ${state.groups.length + 1}`;
-    const group = makeNewGroup(rawName || defaultName, workspaceDir);
+    const group = makeNewGroup(
+      rawName || defaultName,
+      workspaceDir,
+      Boolean(state.defaultUnrestrictedMode),
+    );
     state.groups.unshift(group);
     state.activeChatType = 'group';
     state.activeGroupId = group.id;
     saveState();
     return {
       content: [{ type: 'text', text: `Created group ${group.name}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_rename_group') {
+    const targetGroupId = String(args.groupId || '').trim();
+    const group = targetGroupId
+      ? state.groups.find((g) => g.id === targetGroupId)
+      : getGroup();
+    if (!group) {
+      throw new Error('未找到目标群聊');
+    }
+    const nextName = String(args.name || '').trim().slice(0, 80);
+    if (!nextName) {
+      throw new Error('群名称不能为空');
+    }
+    const prevName = (group.name || '').trim();
+    if (nextName !== prevName) {
+      const now = Date.now();
+      const activeSession = getGroupSession(group);
+      group.name = nextName;
+      for (const dm of state.dms || []) {
+        for (const s of dm.sessions || []) {
+          if (s.mode === 'from_group' && s.sourceGroupId === group.id) {
+            const expectedOldTitle = `来自「${s.sourceGroupName || prevName}」`;
+            s.sourceGroupName = nextName;
+            if (s.title === expectedOldTitle) {
+              s.title = `来自「${nextName}」`;
+            }
+          }
+        }
+      }
+      activeSession.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `你修改群名为“${nextName}”`,
+        timestamp: now,
+      });
+      activeSession.updatedAt = now;
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Renamed group to ${group.name}` }],
       structuredContent: getPublicState(),
     };
   }
@@ -3494,7 +5956,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       // ignore
     }
     if (state.groups.length === 0) {
-      const fresh = makeNewGroup('Agent 群聊');
+      const fresh = makeNewGroup('Agent 群聊', '', Boolean(state.defaultUnrestrictedMode));
       state.groups.push(fresh);
       state.activeGroupId = fresh.id;
     } else if (state.activeGroupId === groupId) {
@@ -3519,6 +5981,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     if (!group.members.some((m) => m.name === found.name)) {
       const now = Date.now();
+      const savedModel = getSavedAgentModel(found.name);
       group.members.push({
         name: found.name,
         description: found.description,
@@ -3526,8 +5989,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         avatarColor: found.avatarColor,
         source: found.source,
         isAdmin: false,
-        model: '',
-        effort: '',
+        model: savedModel.model,
+        effort: savedModel.effort,
       });
       activeSession.messages.push({
         id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
@@ -3817,8 +6280,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const pSet = getPendingSet(group.id, session.id);
     for (const member of targets) {
       pSet.add(member.name);
-      enqueueForAgent(group.id, session.id, member.name, () =>
-        runAgentReply(group.id, session.id, member.name, targetMessageIndex),
+      setGroupAgentActivity(
+        group.id,
+        session.id,
+        member.name,
+        activeGlobalRuns >= MAX_CONCURRENCY ? '排队等待中…' : '正在思考…',
+        activeGlobalRuns >= MAX_CONCURRENCY ? 'queued' : 'thinking',
+      );
+      enqueueForAgent(group.id, session.id, member.name, (sig) =>
+        runAgentReply(group.id, session.id, member.name, targetMessageIndex, 0, null, sig),
       );
     }
 
@@ -3843,7 +6313,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     let dm = state.dms.find((d) => d.agentName === found.name);
     if (!dm) {
-      dm = makeNewDm(found, { mode: 'standalone', title: '新对话' });
+      const savedModel = getSavedAgentModel(found.name);
+      dm = makeNewDm(
+        found,
+        {
+          mode: 'standalone',
+          title: '新对话',
+          model: savedModel.model,
+          effort: savedModel.effort,
+        },
+        Boolean(state.defaultUnrestrictedMode),
+      );
       state.dms.unshift(dm);
     } else {
       dm.description = found.description;
@@ -3877,11 +6357,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     let targetSession = null;
 
     if (!dm) {
-      dm = makeNewDm(agentDef, {
-        mode: 'from_group',
-        sourceGroup: group,
-        sourceMember: memberFallback || null,
-      });
+      dm = makeNewDm(
+        agentDef,
+        {
+          mode: 'from_group',
+          sourceGroup: group,
+          sourceMember: memberFallback || null,
+        },
+        Boolean(group.unrestrictedMode || state.defaultUnrestrictedMode),
+      );
       state.dms.unshift(dm);
       targetSession = dm.sessions[0];
     } else {
@@ -3913,9 +6397,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         existingFromGroup.sourceGroupName = group.name || '群聊';
         existingFromGroup.sourceGroupSessionId = groupSession.id;
         existingFromGroup.workspaceDir = (group.workspaceDir || '').trim();
-        if (memberFallback) {
-          existingFromGroup.model = (memberFallback.model || '').trim();
+        if (memberFallback && (isValidModelId(memberFallback.model) || memberFallback.effort)) {
+          existingFromGroup.model = isValidModelId(memberFallback.model)
+            ? memberFallback.model.trim()
+            : '';
           existingFromGroup.effort = (memberFallback.effort || '').trim();
+        } else {
+          const savedModel = getSavedAgentModel(agentName);
+          existingFromGroup.model = savedModel.model;
+          existingFromGroup.effort = savedModel.effort;
         }
         existingFromGroup.sourceGroupMsgCount = currentMsgCount;
         existingFromGroup.sourceGroupAnnVer = currentAnnVer;
@@ -3935,11 +6425,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // Group hasn't changed since this session was opened -> reuse it
         targetSession = existingFromGroup;
       } else {
+        const savedModel = getSavedAgentModel(agentName);
         targetSession = makeNewDmSession({
           mode: 'from_group',
           sourceGroup: group,
           sourceMember: memberFallback || null,
+          model: savedModel.model,
+          effort: savedModel.effort,
         });
+        if (!targetSession.model && !targetSession.effort && (savedModel.model || savedModel.effort)) {
+          targetSession.model = savedModel.model;
+          targetSession.effort = savedModel.effort;
+        }
         dm.sessions.unshift(targetSession);
       }
       dm.activeSessionId = targetSession.id;
@@ -3982,8 +6479,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     for (const key of Array.from(pendingDmSessions)) {
       if (key.startsWith(`${dmId}::`)) {
         pendingDmSessions.delete(key);
+        dmActivityBySession.delete(key);
       }
     }
+    cancelPendingPermissionsMatching((e) => e.scope === 'dm' && e.dmId === dmId);
     try {
       fs.rmSync(getDmRootDir(dmId), { recursive: true, force: true });
     } catch {
@@ -4006,9 +6505,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const dm = getDm(args.dmId);
     if (!dm) throw new Error('Direct chat not found.');
     const rawTitle = String(args.title || '').trim();
+    const savedModel = getSavedAgentModel(dm.agentName);
     const session = makeNewDmSession({
       mode: 'standalone',
       title: rawTitle || '新对话',
+      model: savedModel.model,
+      effort: savedModel.effort,
     });
     dm.sessions.unshift(session);
     dm.activeSessionId = session.id;
@@ -4041,13 +6543,23 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const sessionId = String(args.sessionId || '').trim();
     dm.sessions = (dm.sessions || []).filter((s) => s.id !== sessionId);
     pendingDmSessions.delete(`${dm.id}::${sessionId}`);
+    clearDmSessionActivity(dm.id, sessionId);
+    cancelPendingPermissionsMatching(
+      (e) => e.scope === 'dm' && e.dmId === dm.id && e.sessionId === sessionId,
+    );
     try {
       fs.rmSync(getDmSessionFilesDir(dm.id, sessionId), { recursive: true, force: true });
     } catch {
       // ignore
     }
     if (dm.sessions.length === 0) {
-      const fresh = makeNewDmSession({ mode: 'standalone', title: '新对话' });
+      const savedModel = getSavedAgentModel(dm.agentName);
+      const fresh = makeNewDmSession({
+        mode: 'standalone',
+        title: '新对话',
+        model: savedModel.model,
+        effort: savedModel.effort,
+      });
       dm.sessions.push(fresh);
       dm.activeSessionId = fresh.id;
     } else if (dm.activeSessionId === sessionId) {
@@ -4148,8 +6660,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     const key = `${dm.id}::${session.id}`;
     pendingDmSessions.add(key);
-    enqueueForDmSession(dm.id, session.id, () =>
-      runDmReply(dm.id, session.id, promptForAgent),
+    setDmSessionActivity(
+      dm.id,
+      session.id,
+      activeGlobalRuns >= MAX_CONCURRENCY ? '排队等待中…' : '正在思考…',
+      activeGlobalRuns >= MAX_CONCURRENCY ? 'queued' : 'thinking',
+    );
+    enqueueForDmSession(dm.id, session.id, (sig) =>
+      runDmReply(dm.id, session.id, promptForAgent, sig),
     );
 
     return {
@@ -4341,25 +6859,80 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   if (name === 'gc_list_models') {
-    const models = await fetchAvailableModels(Boolean(args.forceRefresh));
+    if (Boolean(args.forceRefresh)) {
+      const result = await refreshAvailableModels();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: result.refreshFailed
+              ? `Failed to refresh models: ${result.error}`
+              : `Refreshed ${result.models.length} models`,
+          },
+        ],
+        structuredContent: {
+          models: result.models,
+          defaultEfforts: EFFORT_LEVELS,
+          updatedAt: result.updatedAt,
+          refreshed: result.refreshed,
+          refreshFailed: result.refreshFailed,
+          error: result.error || '',
+        },
+      };
+    }
+    const models = await fetchAvailableModels(false);
     return {
-      content: [{ type: 'text', text: `Loaded ${models.length} models` }],
+      content: [{ type: 'text', text: `Loaded ${models.length} cached models` }],
       structuredContent: {
         models,
         defaultEfforts: EFFORT_LEVELS,
+        updatedAt: cachedModelsAt || 0,
+        refreshed: false,
+        refreshFailed: false,
       },
+    };
+  }
+
+  if (name === 'gc_stop_agent') {
+    const scope = String(args.scope || 'group');
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      const runKey = getDmRunKey(dm.id, session.id);
+      const stopped = requestStopRun(runKey);
+      if (stopped) {
+        setDmSessionActivity(dm.id, session.id, '正在终止…', 'queued');
+      }
+      return {
+        content: [{ type: 'text', text: stopped ? `Stopping ${dm.agentName}` : 'No active run' }],
+        structuredContent: { ...getPublicState(), stopped },
+      };
+    }
+    const group = getGroup(args.groupId);
+    const session = getGroupSession(group, args.sessionId);
+    const agentName = String(args.agentName || '').trim();
+    if (!agentName) throw new Error('Missing agentName.');
+    const runKey = getGroupRunKey(group.id, session.id, agentName);
+    const stopped = requestStopRun(runKey);
+    if (stopped) {
+      setGroupAgentActivity(group.id, session.id, agentName, '正在终止…', 'queued');
+    }
+    return {
+      content: [{ type: 'text', text: stopped ? `Stopping ${agentName}` : 'No active run' }],
+      structuredContent: { ...getPublicState(), stopped },
     };
   }
 
   if (name === 'gc_set_agent_model') {
     const scope = String(args.scope || 'group');
-    const nextModel = String(args.model || '').trim();
+    const rawModel = String(args.model || '').trim();
+    if (rawModel === MODEL_LOADING_PLACEHOLDER) {
+      throw new Error('模型列表尚未加载，请先点击刷新或选择有效模型。');
+    }
+    const nextModel = isValidModelId(rawModel) ? rawModel : '';
     const rawEffort = String(args.effort || '').trim().toLowerCase();
     const nextEffort = EFFORT_LEVELS.includes(rawEffort) ? rawEffort : '';
-
-    if (nextModel && !cachedModels) {
-      await fetchAvailableModels(false).catch(() => {});
-    }
 
     if (scope === 'dm') {
       const dm = getDm(args.dmId);
@@ -4367,6 +6940,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const session = getDmSession(dm, args.sessionId);
       session.model = nextModel;
       session.effort = nextEffort;
+      setSavedAgentModel(dm.agentName, nextModel, nextEffort);
+      clearAgentCircuitBreaker(dm.agentName);
       saveState();
       return {
         content: [
@@ -4387,6 +6962,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     member.model = nextModel;
     member.effort = nextEffort;
+    setSavedAgentModel(member.name, nextModel, nextEffort);
+    clearAgentCircuitBreaker(member.name);
     saveState();
     return {
       content: [
@@ -4395,6 +6972,114 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           text: `Updated ${member.name} model=${nextModel || 'default'}, effort=${nextEffort || 'default'}`,
         },
       ],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_fork_session') {
+    const scope = String(args.scope || 'group');
+    const messageId = String(args.messageId || '').trim();
+    if (!messageId) throw new Error('Missing messageId.');
+    const now = Date.now();
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const srcSession = getDmSession(dm, args.sessionId);
+      const msgs = Array.isArray(srcSession.messages) ? srcSession.messages : [];
+      const idx = msgs.findIndex((m) => m.id === messageId);
+      if (idx < 0) throw new Error('未找到要分叉的消息。');
+
+      const forkedMessages = cloneJsonSafe(msgs.slice(0, idx + 1));
+      const newSession = makeNewDmSession({
+        mode: srcSession.mode || 'standalone',
+        title: makeForkTitle(srcSession.title),
+        workspaceDir: srcSession.workspaceDir || '',
+        model: srcSession.model || '',
+        effort: srcSession.effort || '',
+      });
+      newSession.sourceGroupId = srcSession.sourceGroupId || null;
+      newSession.sourceGroupSessionId = srcSession.sourceGroupSessionId || null;
+      newSession.sourceGroupName = srcSession.sourceGroupName || '';
+      newSession.sourceGroupMsgCount = Number(srcSession.sourceGroupMsgCount) || 0;
+      newSession.sourceGroupAnnVer = Number(srcSession.sourceGroupAnnVer) || 0;
+      newSession.seededAnnouncement = srcSession.seededAnnouncement || '';
+      newSession.seededGroupTranscript = srcSession.seededGroupTranscript || '';
+      newSession.seededGroupFilesNote = srcSession.seededGroupFilesNote || '';
+      newSession.seededForkTranscript = formatMessagesAsTranscript(forkedMessages);
+      newSession.forkedFromSessionId = srcSession.id;
+      newSession.forkedFromTitle = srcSession.title || '原会话';
+
+      const srcDir = getDmSessionFilesDir(dm.id, srcSession.id);
+      const dstDir = getDmSessionFilesDir(dm.id, newSession.id);
+      const srcDirPrefix = normalizePathKey(srcDir) + path.sep;
+      const clonedFiles = [];
+      for (const f of srcSession.files || []) {
+        if (!f || !f.path) continue;
+        const nextF = cloneJsonSafe(f);
+        try {
+          if (fs.existsSync(f.path) && normalizePathKey(f.path).startsWith(srcDirPrefix)) {
+            const dstPath = path.join(dstDir, path.basename(f.path));
+            fs.copyFileSync(f.path, dstPath);
+            nextF.path = dstPath;
+          }
+        } catch {
+          // Keep original path reference if copy fails
+        }
+        clonedFiles.push(nextF);
+      }
+      newSession.files = clonedFiles;
+      newSession.messages = [
+        ...forkedMessages,
+        {
+          id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'system',
+          sender: 'system',
+          text: `已从「${newSession.forkedFromTitle}」的此处分叉为新会话（后续对话将在此分支独立进行，原会话不受影响）`,
+          timestamp: now,
+        },
+      ];
+      newSession.createdAt = now;
+      newSession.updatedAt = now;
+      dm.sessions.unshift(newSession);
+      dm.activeSessionId = newSession.id;
+      dm.updatedAt = now;
+      saveState();
+      return {
+        content: [{ type: 'text', text: `Forked DM session ${newSession.title}` }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const srcSession = getGroupSession(group, args.sessionId);
+    const msgs = Array.isArray(srcSession.messages) ? srcSession.messages : [];
+    const idx = msgs.findIndex((m) => m.id === messageId);
+    if (idx < 0) throw new Error('未找到要分叉的消息。');
+
+    const forkedMessages = cloneJsonSafe(msgs.slice(0, idx + 1));
+    const newSession = makeNewGroupSession(makeForkTitle(srcSession.title));
+    newSession.forkHistoryEndIndex = forkedMessages.length;
+    newSession.forkedFromSessionId = srcSession.id;
+    newSession.forkedFromTitle = srcSession.title || '原会话';
+    newSession.messages = [
+      ...forkedMessages,
+      {
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `已从「${newSession.forkedFromTitle}」的此处分叉为新会话（后续对话将在此分支独立进行，原会话不受影响）`,
+        timestamp: now,
+      },
+    ];
+    newSession.createdAt = now;
+    newSession.updatedAt = now;
+    group.sessions.unshift(newSession);
+    group.activeSessionId = newSession.id;
+    group.updatedAt = now;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Forked group session ${newSession.title}` }],
       structuredContent: getPublicState(),
     };
   }
@@ -4560,6 +7245,246 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     saveState();
     return {
       content: [{ type: 'text', text: `Updated avatar for ${agentName}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_set_unrestricted_mode') {
+    const scope = String(args.scope || 'group');
+    const enabled = Boolean(args.enabled);
+    const now = Date.now();
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm);
+      if (Boolean(dm.unrestrictedMode) !== enabled) {
+        dm.unrestrictedMode = enabled;
+        session.messages.push({
+          id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+          role: 'system',
+          sender: 'system',
+          text: enabled
+            ? '已开启无限制模式（默认自动通过所有权限申请）'
+            : '已关闭无限制模式（恢复工具权限确认）',
+          timestamp: now,
+        });
+        session.updatedAt = now;
+        dm.updatedAt = now;
+        saveState();
+      }
+      if (enabled) {
+        autoApprovePendingPermissionsMatching((e) => e.scope === 'dm' && e.dmId === dm.id);
+      }
+      return {
+        content: [{ type: 'text', text: `Set DM unrestrictedMode=${enabled}` }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
+    const prev = Boolean(group.unrestrictedMode);
+    group.unrestrictedMode = enabled;
+    state.defaultUnrestrictedMode = enabled;
+    if (prev !== enabled) {
+      activeSession.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: enabled
+          ? '已开启无限制模式（默认自动通过所有权限申请，新建群聊也将默认开启）'
+          : '已关闭无限制模式（恢复工具权限确认）',
+        timestamp: now,
+      });
+      activeSession.updatedAt = now;
+      group.updatedAt = now;
+    }
+    saveState();
+    if (enabled) {
+      autoApprovePendingPermissionsMatching((e) => e.scope === 'group' && e.groupId === group.id);
+    }
+    return {
+      content: [{ type: 'text', text: `Set group unrestrictedMode=${enabled}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_respond_permission') {
+    const permId = String(args.permId || '').trim();
+    const optionId = String(args.optionId || '').trim();
+    const entry = pendingPermissionRequests.get(permId);
+    if (!entry) {
+      return {
+        content: [{ type: 'text', text: 'Permission request already handled or expired' }],
+        structuredContent: getPublicState(),
+      };
+    }
+    entry.resolve(optionId || null);
+    return {
+      content: [{ type: 'text', text: `Responded to permission ${permId} with ${optionId}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_submit_questionnaire') {
+    const scope = String(args.scope || 'group');
+    const messageId = String(args.messageId || '').trim();
+    const questionnaireId = String(args.questionnaireId || '').trim();
+    const skipped = Boolean(args.skipped);
+    const rawAnswers = Array.isArray(args.answers) ? args.answers : [];
+    const now = Date.now();
+
+    const buildNormalizedAnswers = (q) =>
+      (q.questions || []).map((item, idx) => {
+        const found = rawAnswers.find((a) => Number(a?.questionIndex) === idx) || rawAnswers[idx] || {};
+        const selected = Array.isArray(found.selected)
+          ? found.selected.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+        const customText = String(found.customText || '').trim();
+        return {
+          questionIndex: idx,
+          question: item.question,
+          selected,
+          customText,
+        };
+      });
+
+    const formatAnswerText = (q, normalized, isSkipped) => {
+      if (isSkipped) {
+        return `已跳过「${q.title}」，请按你的默认建议继续。`;
+      }
+      const lines = [`已完成「${q.title}」：`];
+      for (let i = 0; i < normalized.length; i++) {
+        const a = normalized[i];
+        const parts = [...a.selected];
+        if (a.customText) parts.push(a.customText);
+        const ans = parts.length > 0 ? parts.join('、') : '（未选择）';
+        lines.push(`${i + 1}. ${a.question} → ${ans}`);
+      }
+      return lines.join('\n');
+    };
+
+    if (scope === 'dm') {
+      const dm = getDm(args.dmId);
+      if (!dm) throw new Error('Direct chat not found.');
+      const session = getDmSession(dm, args.sessionId);
+      const msg = (session.messages || []).find(
+        (m) =>
+          m.id === messageId &&
+          m.questionnaire &&
+          (!questionnaireId || m.questionnaire.id === questionnaireId),
+      );
+      if (!msg || !msg.questionnaire) {
+        throw new Error('未找到对应的问卷');
+      }
+      if (msg.questionnaire.status !== 'pending') {
+        return {
+          content: [{ type: 'text', text: 'Questionnaire already submitted' }],
+          structuredContent: getPublicState(),
+        };
+      }
+      const normalized = buildNormalizedAnswers(msg.questionnaire);
+      msg.questionnaire.status = skipped ? 'skipped' : 'submitted';
+      msg.questionnaire.answers = normalized;
+      msg.questionnaire.submittedAt = now;
+
+      const summaryText = formatAnswerText(msg.questionnaire, normalized, skipped);
+      session.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'user',
+        sender: '我',
+        text: summaryText,
+        questionnaireRef: {
+          questionnaireId: msg.questionnaire.id,
+          title: msg.questionnaire.title,
+          agentName: dm.agentName,
+        },
+        images: [],
+        attachments: [],
+        timestamp: now,
+      });
+      session.updatedAt = now;
+      dm.updatedAt = now;
+      dm.unreadCount = 0;
+      saveState();
+
+      const key = `${dm.id}::${session.id}`;
+      pendingDmSessions.add(key);
+      setDmSessionActivity(dm.id, session.id, '已收到问卷结果，正在思考…', 'thinking');
+      enqueueForDmSession(dm.id, session.id, (sig) =>
+        runDmReply(dm.id, session.id, summaryText, sig),
+      );
+
+      return {
+        content: [{ type: 'text', text: `Submitted questionnaire to ${dm.agentName}` }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const group = getGroup(args.groupId);
+    const session = getGroupSession(group, args.sessionId);
+    const msg = (session.messages || []).find(
+      (m) =>
+        m.id === messageId &&
+        m.questionnaire &&
+        (!questionnaireId || m.questionnaire.id === questionnaireId),
+    );
+    if (!msg || !msg.questionnaire) {
+      throw new Error('未找到对应的群问卷');
+    }
+    if (msg.questionnaire.status !== 'pending') {
+      return {
+        content: [{ type: 'text', text: 'Questionnaire already submitted' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    const normalized = buildNormalizedAnswers(msg.questionnaire);
+    msg.questionnaire.status = skipped ? 'skipped' : 'submitted';
+    msg.questionnaire.answers = normalized;
+    msg.questionnaire.submittedAt = now;
+
+    const targetAgentName = msg.questionnaire.agentName || msg.sender;
+    const summaryText = formatAnswerText(msg.questionnaire, normalized, skipped);
+    session.messages.push({
+      id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      role: 'user',
+      sender: '我',
+      text: summaryText,
+      questionnaireRef: {
+        questionnaireId: msg.questionnaire.id,
+        title: msg.questionnaire.title,
+        agentName: targetAgentName,
+      },
+      images: [],
+      attachments: [],
+      timestamp: now,
+    });
+    session.updatedAt = now;
+    group.updatedAt = now;
+    group.unreadCount = 0;
+    const targetMessageIndex = session.messages.length;
+    saveState();
+
+    const targetMember = group.members.find((m) => m.name === targetAgentName);
+    if (targetMember) {
+      const pSet = getPendingSet(group.id, session.id);
+      pSet.add(targetMember.name);
+      setGroupAgentActivity(
+        group.id,
+        session.id,
+        targetMember.name,
+        '已收到问卷结果，正在思考…',
+        'thinking',
+      );
+      enqueueForAgent(group.id, session.id, targetMember.name, (sig) =>
+        runAgentReply(group.id, session.id, targetMember.name, targetMessageIndex, 0, null, sig),
+      );
+    }
+
+    return {
+      content: [{ type: 'text', text: `Submitted group questionnaire to ${targetAgentName}` }],
       structuredContent: getPublicState(),
     };
   }
