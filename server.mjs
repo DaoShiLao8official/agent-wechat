@@ -21,8 +21,10 @@ const MAX_CONCURRENCY = 4;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DISPATCH_DEPTH = 4;
+const FREE_MODE_MAX_ROUNDS = 6;
+const FREE_MODE_BID_MODEL = 'gemini-4-hydrogen-low';
 const ADMIN_PROMPT_VERSION = 2;
-const GROUP_FORMAT_VERSION = 3;
+const GROUP_FORMAT_VERSION = 4;
 const AGY_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min with ZERO output
 const AGY_MODELS_IDLE_TIMEOUT_MS = 90 * 1000; // 90s with ZERO output
 const CIRCUIT_FAILURE_THRESHOLD = 3;
@@ -653,6 +655,7 @@ function makeNewGroup(name = 'Agent 群聊', workspaceDir = '', unrestrictedMode
     name: name.trim() || 'Agent 群聊',
     workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
     unrestrictedMode: Boolean(unrestrictedMode),
+    freeMode: false,
     announcement: '',
     announcementVersion: 0,
     createdAt: now,
@@ -712,6 +715,7 @@ function normalizeGroup(g) {
     name: g?.name || 'Agent 群聊',
     workspaceDir: typeof g?.workspaceDir === 'string' ? g.workspaceDir : '',
     unrestrictedMode: Boolean(g?.unrestrictedMode),
+    freeMode: Boolean(g?.freeMode),
     announcement: typeof g?.announcement === 'string' ? g.announcement : '',
     announcementVersion: Number(g?.announcementVersion) || 0,
     createdAt: g?.createdAt || now,
@@ -1080,6 +1084,7 @@ function loadState() {
           activeGroupId,
           activeDmId,
           defaultUnrestrictedMode: Boolean(parsed.defaultUnrestrictedMode),
+          notificationsEnabled: parsed.notificationsEnabled !== false,
           groups,
           dms,
           agentAvatars,
@@ -1101,6 +1106,7 @@ function loadState() {
           activeGroupId: g.id,
           activeDmId: null,
           defaultUnrestrictedMode: Boolean(parsed.defaultUnrestrictedMode),
+          notificationsEnabled: parsed.notificationsEnabled !== false,
           groups: [g],
           dms,
           agentAvatars,
@@ -1118,6 +1124,7 @@ function loadState() {
     activeGroupId: initial.id,
     activeDmId: null,
     defaultUnrestrictedMode: false,
+    notificationsEnabled: true,
     groups: [initial],
     dms: [],
     agentAvatars: {},
@@ -1350,6 +1357,8 @@ const dmSessionQueues = new Map();
 // Live interactive permission requests awaiting user decision in ACP mode:
 // Map<permId, { id, scope, groupId, dmId, sessionId, agentName, toolName, title, detail, options, createdAt, resolve }>
 const pendingPermissionRequests = new Map();
+// Free discussion mode runtime state per group session: Map<`${groupId}::${sessionId}`, runtimeObj>
+const freeModeRuntimeBySession = new Map();
 let activeGlobalRuns = 0;
 const globalWaiters = [];
 
@@ -1512,6 +1521,129 @@ function getDmPendingActivity(dmId) {
   return latest ? { status: latest.status, phase: latest.phase } : null;
 }
 
+let lastDesktopNotifyAt = 0;
+let lastDesktopNotifyKind = '';
+
+function escapeXmlText(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function sendDesktopNotification({ title = 'Agent Group', body = '', kind = 'done', force = false } = {}) {
+  if (!force && state.notificationsEnabled === false) return false;
+  const cleanTitle = truncateInline(title || 'Agent Group', 64);
+  const cleanBody = truncateInline(body || '有新的消息更新', 140);
+  const now = Date.now();
+  // Prevent overlapping duplicate chimes within 1.2s for the same kind (still allow awaiting to interrupt done)
+  if (!force && now - lastDesktopNotifyAt < 1200 && lastDesktopNotifyKind === kind) {
+    return false;
+  }
+  lastDesktopNotifyAt = now;
+  lastDesktopNotifyKind = kind;
+
+  const logFile = process.env.AGENT_GROUP_CHAT_NOTIFY_LOG;
+  if (logFile) {
+    try {
+      fs.appendFileSync(
+        logFile,
+        JSON.stringify({ ts: now, kind, title: cleanTitle, body: cleanBody }) + '\n',
+        'utf8',
+      );
+    } catch {
+      // ignore
+    }
+  }
+  if (process.env.AGENT_GROUP_CHAT_DISABLE_NOTIFY === '1') {
+    return true;
+  }
+
+  try {
+    if (process.platform === 'win32') {
+      const wavName =
+        kind === 'awaiting'
+          ? 'Windows Notify Calendar.wav'
+          : kind === 'error'
+            ? 'Windows Notify System Generic.wav'
+            : 'Windows Notify Messaging.wav';
+      const fallbackSound =
+        kind === 'awaiting' ? 'Exclamation' : kind === 'error' ? 'Hand' : 'Asterisk';
+      const toastXml = `<toast><visual><binding template="ToastGeneric"><text>${escapeXmlText(cleanTitle)}</text><text>${escapeXmlText(cleanBody)}</text></binding></visual><audio silent="true"/></toast>`;
+      const psEsc = (s) => String(s || '').replace(/'/g, "''");
+      const psScript = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'SilentlyContinue'
+$shown = $false
+try {
+  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+  $xml.LoadXml('${psEsc(toastXml)}')
+  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+  $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+  $shown = $true
+} catch {}
+if (-not $shown) {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $ni = New-Object System.Windows.Forms.NotifyIcon
+    $ni.Icon = [System.Drawing.SystemIcons]::Information
+    $ni.Visible = $true
+    $ni.ShowBalloonTip(5000, '${psEsc(cleanTitle)}', '${psEsc(cleanBody)}', [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-Sleep -Milliseconds 300
+  } catch {}
+}
+try {
+  $wav = Join-Path $env:WINDIR 'Media\\${psEsc(wavName)}'
+  if (Test-Path $wav) {
+    (New-Object System.Media.SoundPlayer $wav).PlaySync()
+  } else {
+    [System.Media.SystemSounds]::${fallbackSound}.Play()
+    Start-Sleep -Milliseconds 600
+  }
+} catch {}
+if ($ni) {
+  try { $ni.Visible = $false; $ni.Dispose() } catch {}
+}
+`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+        { detached: true, stdio: 'ignore', windowsHide: true },
+      );
+      child.unref();
+      return true;
+    }
+
+    if (process.platform === 'darwin') {
+      const esc = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      const sound = kind === 'awaiting' ? 'Ping' : 'Glass';
+      const child = spawn(
+        'osascript',
+        ['-e', `display notification "${esc(cleanBody)}" with title "${esc(cleanTitle)}" sound name "${sound}"`],
+        { detached: true, stdio: 'ignore' },
+      );
+      child.unref();
+      return true;
+    }
+
+    const child = spawn('notify-send', [cleanTitle, cleanBody], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function formatPermissionDetail(toolCall) {
   if (!toolCall || typeof toolCall !== 'object') return '';
   const params = toolCall.args || toolCall.rawInput || {};
@@ -1591,6 +1723,15 @@ function registerPermissionRequest({
       createdAt: Date.now(),
       resolve: done,
     });
+    const chatLabel =
+      scope === 'dm'
+        ? agentName || '私聊'
+        : state.groups.find((g) => g.id === groupId)?.name || '群聊';
+    sendDesktopNotification({
+      kind: 'awaiting',
+      title: `待你确认权限 · ${chatLabel}`,
+      body: `${agentName}：${desc.active}`,
+    });
   });
   return { permId, promise };
 }
@@ -1659,6 +1800,101 @@ function cancelPendingPermissionsMatching(predicate) {
   }
 }
 
+function getFreeModeKey(groupId, sessionId) {
+  return `${groupId}::${sessionId}`;
+}
+
+function getFreeModeRuntime(groupId, sessionId) {
+  const key = getFreeModeKey(groupId, sessionId);
+  let rt = freeModeRuntimeBySession.get(key);
+  if (!rt) {
+    rt = {
+      generation: 0,
+      round: 0,
+      maxRounds: FREE_MODE_MAX_ROUNDS,
+      phase: 'idle', // 'idle' | 'bidding' | 'selected' | 'paused' | 'exhausted' | 'ended'
+      paused: false,
+      exhausted: false,
+      biddingAgents: [],
+      bids: [],
+      winner: '',
+      triggerKind: '', // 'dice' | 'mention'
+      statusText: '',
+      missCounts: {},
+      waveRemaining: 0,
+      waveLastSpeaker: '',
+      waveTriggeredMention: false,
+      abortController: null,
+    };
+    freeModeRuntimeBySession.set(key, rt);
+  }
+  return rt;
+}
+
+function abortFreeModeBidding(rt) {
+  if (rt && rt.abortController) {
+    try {
+      rt.abortController.abort();
+    } catch {
+      // ignore
+    }
+    rt.abortController = null;
+  }
+}
+
+function resetFreeModeSession(groupId, sessionId, { keepMissCounts = false } = {}) {
+  const rt = getFreeModeRuntime(groupId, sessionId);
+  abortFreeModeBidding(rt);
+  rt.generation += 1;
+  rt.round = 0;
+  rt.maxRounds = FREE_MODE_MAX_ROUNDS;
+  rt.phase = 'idle';
+  rt.paused = false;
+  rt.exhausted = false;
+  rt.biddingAgents = [];
+  rt.bids = [];
+  rt.winner = '';
+  rt.triggerKind = '';
+  rt.statusText = '';
+  rt.waveRemaining = 0;
+  rt.waveLastSpeaker = '';
+  rt.waveTriggeredMention = false;
+  if (!keepMissCounts) {
+    rt.missCounts = {};
+  }
+  return rt;
+}
+
+function serializeFreeModeStatus(groupId, sessionId) {
+  const rt = freeModeRuntimeBySession.get(getFreeModeKey(groupId, sessionId));
+  if (!rt) {
+    return {
+      round: 0,
+      maxRounds: FREE_MODE_MAX_ROUNDS,
+      phase: 'idle',
+      paused: false,
+      exhausted: false,
+      biddingAgents: [],
+      bids: [],
+      winner: '',
+      triggerKind: '',
+      statusText: '',
+    };
+  }
+  return {
+    round: rt.round,
+    maxRounds: rt.maxRounds,
+    phase: rt.phase,
+    paused: Boolean(rt.paused),
+    exhausted: Boolean(rt.exhausted),
+    biddingAgents: Array.isArray(rt.biddingAgents) ? [...rt.biddingAgents] : [],
+    bids: Array.isArray(rt.bids) ? rt.bids : [],
+    winner: rt.winner || '',
+    triggerKind: rt.triggerKind || '',
+    statusText: rt.statusText || '',
+  };
+}
+
 function clearGroupPending(groupId) {
   const prefix = `${groupId}::`;
   for (const key of Array.from(pendingByGroupSession.keys())) {
@@ -1666,6 +1902,12 @@ function clearGroupPending(groupId) {
   }
   for (const key of Array.from(agentActivityByGroupSession.keys())) {
     if (key.startsWith(prefix)) agentActivityByGroupSession.delete(key);
+  }
+  for (const [key, rt] of Array.from(freeModeRuntimeBySession.entries())) {
+    if (key.startsWith(prefix)) {
+      abortFreeModeBidding(rt);
+      freeModeRuntimeBySession.delete(key);
+    }
   }
   cancelPendingPermissionsMatching((e) => e.scope === 'group' && e.groupId === groupId);
 }
@@ -1676,6 +1918,11 @@ function clearGroupSessionPending(groupId, sessionId) {
   for (const key of Array.from(agentActivityByGroupSession.keys())) {
     if (key.startsWith(`${prefix}::`)) agentActivityByGroupSession.delete(key);
   }
+  const rt = freeModeRuntimeBySession.get(prefix);
+  if (rt) {
+    abortFreeModeBidding(rt);
+    freeModeRuntimeBySession.delete(prefix);
+  }
   cancelPendingPermissionsMatching(
     (e) => e.scope === 'group' && e.groupId === groupId && e.sessionId === sessionId,
   );
@@ -1685,6 +1932,9 @@ function hasAnyPending() {
   if (pendingDmSessions.size > 0 || pendingPermissionRequests.size > 0) return true;
   for (const set of pendingByGroupSession.values()) {
     if (set.size > 0) return true;
+  }
+  for (const rt of freeModeRuntimeBySession.values()) {
+    if (rt.phase === 'bidding') return true;
   }
   return false;
 }
@@ -3141,7 +3391,8 @@ function buildIncrementalPrompt(
 系统会把图片直接渲染到聊天框中并自动归档到「群文件」。多张图或图文分层可直接按顺序写多个 <send_image .../> 与文字/<split/>。
 5. 下方会列出当前群文件的名称、概要与本地路径。当你判断需要查看某个文件的详细内容时，请使用读文件工具按需读取对应路径；不需要时不必读取。
 6. 中途主动汇报进度：当任务需要多步工具调用或耗时较长时，在完成一个关键阶段或准备进入下一步较耗时操作前，可以直接在调用工具的同时输出 1～2 句简短自然的进度同步（说明刚做完什么、接下来做什么），系统会立即实时发到群聊中；简单或一步即可完成的任务无需多余汇报。
-7. 直接以你的角色身份自然回复。`,
+7. 自由讨论模式说明：当群聊开启「自由讨论模式」时，任何成员都可以自由参与群内讨论。若你想明确点名某位或多位成员回应，直接在消息中写 @角色名（系统会直接同时唤起所有被 @ 的成员）；若不带 @，其他有意愿的成员会通过举手摇色子自然接话。讨论已说清或无需继续时自然收尾即可。
+8. 直接以你的角色身份自然回复。`,
     );
     if (isAdmin) {
       lines.push(adminPromptBlock);
@@ -3161,7 +3412,8 @@ function buildIncrementalPrompt(
         `【群聊消息能力更新】
 - 如需把回复按层次分成多个独立气泡发送，可在分段处插入 <split/> 标签。
 - 如需发送图片并在聊天框中直接展示（同时自动存入群文件），可插入 <send_image path="本地图片路径" summary="简短说明"/>。
-- 支持中途主动进度汇报：遇到多步、较耗时的任务时，在完成关键阶段或准备进入下一步耗时操作前，可在调用工具的同时输出 1～2 句简短进度说明，系统会立刻实时发到群里（简单任务无需多余汇报）。`,
+- 支持中途主动进度汇报：遇到多步、较耗时的任务时，在完成关键阶段或准备进入下一步耗时操作前，可在调用工具的同时输出 1～2 句简短进度说明，系统会立刻实时发到群里（简单任务无需多余汇报）。
+- 支持「自由讨论模式」：开启后任意成员均可在消息中使用 @角色名 直接唤起对应成员讨论；不带 @ 时则由其他有意愿成员举手抽签接力。`,
       );
     }
     const currentWs = (group.workspaceDir || '').trim();
@@ -3196,6 +3448,237 @@ function buildIncrementalPrompt(
   return lines.join('\n\n');
 }
 
+function parseBidJsonFromText(rawText) {
+  const str = String(rawText || '').trim();
+  if (!str) return null;
+  try {
+    return JSON.parse(str);
+  } catch {
+    const match = str.match(/\{[\s\S]*?\}/);
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function pickWeightedBid(bidsWithWeights) {
+  if (!Array.isArray(bidsWithWeights) || bidsWithWeights.length === 0) return null;
+  if (bidsWithWeights.length === 1) return bidsWithWeights[0];
+  let total = 0;
+  for (const b of bidsWithWeights) {
+    total += Math.max(1, Number(b.weight) || 1);
+  }
+  let r = Math.random() * total;
+  for (const b of bidsWithWeights) {
+    r -= Math.max(1, Number(b.weight) || 1);
+    if (r <= 0) return b;
+  }
+  return bidsWithWeights[bidsWithWeights.length - 1];
+}
+
+async function evaluateFreeModeBid({ member, agentDef, group, session, isUserInitiated, signal }) {
+  const recent = (session.messages || [])
+    .filter((m) => (m.role === 'user' || m.role === 'agent') && !m.error)
+    .slice(-10)
+    .map((m) => {
+      const who = m.role === 'user' ? '用户' : m.sender;
+      const body = truncateInline(m.text || (m.questionnaire ? `[群问卷] ${m.questionnaire.title}` : '[附件/图片]'), 160);
+      return `${who}: ${body}`;
+    })
+    .join('\n');
+
+  const personaSnippet = truncateInline(
+    `${agentDef?.description || member.description || ''} ${(agentDef?.body || '').slice(0, 260)}`,
+    320,
+  );
+  const annSnippet = truncateInline(group.announcement || '', 200);
+  const bidPrompt = [
+    `你是群聊「${group.name}」的成员 "${member.name}"。`,
+    personaSnippet ? `角色简介：${personaSnippet}` : '',
+    annSnippet ? `群公告摘要：${annSnippet}` : '',
+    `【最近群聊消息】\n${recent || '（暂无）'}`,
+    isUserInitiated
+      ? `用户刚刚在群里发了消息（未指定 @ 任何人）。请结合你的角色性格与专长，判断你是否愿意报名本次发言权；若与你相关或你能回应，可积极举手。`
+      : `群友刚刚发了消息（未指定 @ 任何人）。请结合你的角色性格与专长，判断你现在是否真的有话想接、想补充或想反驳；如果话题已经说清或只是礼貌性附和，请填 want: false，不要硬凑话。`,
+    `请严格只输出一行合法 JSON（不要输出其他任何文字，不要调用任何工具）：`,
+    `{"want": true或false, "priority": 1或2, "reason": "10字以内简短理由"}`,
+    `说明：priority=1 表示顺便接一句，priority=2 表示有关键补充/反驳/强表达欲。`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const agyBin = resolveAgyBinary();
+  const res = await execAgy(
+    agyBin,
+    [
+      '-p',
+      bidPrompt,
+      '--model',
+      FREE_MODE_BID_MODEL,
+      '--output-format',
+      'json',
+      '--disable-slash-commands',
+    ],
+    { signal, idleTimeoutMs: 30000 },
+  );
+  if (res.aborted || res.timedOut || res.code !== 0) {
+    return { agentName: member.name, want: false, priority: 1, reason: '' };
+  }
+  const outer = parseAgyJsonOutput(res.stdout);
+  const innerText = typeof outer?.response === 'string' ? outer.response : res.stdout;
+  const parsed = parseBidJsonFromText(innerText);
+  if (!parsed || typeof parsed !== 'object') {
+    return { agentName: member.name, want: false, priority: 1, reason: '' };
+  }
+  return {
+    agentName: member.name,
+    want: Boolean(parsed.want),
+    priority: Number(parsed.priority) >= 2 ? 2 : 1,
+    reason: truncateInline(parsed.reason || '', 24),
+  };
+}
+
+async function startFreeModeBidding(
+  groupId,
+  sessionId,
+  { expectedGen, targetMessageIndex, excludeAgentName = '', isUserInitiated = false },
+) {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group || !group.freeMode) return;
+  const session = (group.sessions || []).find((s) => s.id === sessionId);
+  if (!session) return;
+  const rt = getFreeModeRuntime(groupId, sessionId);
+  if (rt.generation !== expectedGen || rt.paused) return;
+
+  const eligible = group.members.filter((m) => m.name !== excludeAgentName);
+  if (eligible.length === 0) {
+    rt.phase = 'ended';
+    rt.statusText = '暂无其他可发言成员，讨论结束';
+    return;
+  }
+
+  abortFreeModeBidding(rt);
+  const ctrl = new AbortController();
+  rt.abortController = ctrl;
+  rt.phase = 'bidding';
+  rt.biddingAgents = eligible.map((m) => m.name);
+  rt.bids = [];
+  rt.winner = '';
+  rt.triggerKind = 'dice';
+  const roundPrefix = isUserInitiated ? '首轮响应' : `自由接力 ${rt.round}/${rt.maxRounds}`;
+  rt.statusText = `${roundPrefix} · 正在征集发言意愿（${eligible.length} 人）…`;
+
+  const availableMap = new Map(scanCustomAgents().map((a) => [a.name, a]));
+
+  let results = [];
+  try {
+    results = await Promise.all(
+      eligible.map((member) =>
+        evaluateFreeModeBid({
+          member,
+          agentDef: availableMap.get(member.name),
+          group,
+          session,
+          isUserInitiated,
+          signal: ctrl.signal,
+        }).catch(() => ({ agentName: member.name, want: false, priority: 1, reason: '' })),
+      ),
+    );
+  } finally {
+    if (rt.abortController === ctrl) {
+      rt.abortController = null;
+    }
+  }
+
+  // Re-verify state after async bidding finishes
+  const curGroup = state.groups.find((g) => g.id === groupId);
+  const curSession = curGroup?.sessions?.find((s) => s.id === sessionId);
+  if (!curGroup || !curSession || !curGroup.freeMode || rt.generation !== expectedGen || rt.paused) {
+    return;
+  }
+
+  const raised = results
+    .filter((b) => b.want && curGroup.members.some((m) => m.name === b.agentName))
+    .map((b) => {
+      const missBonus = Number(rt.missCounts[b.agentName]) || 0;
+      const base = b.priority >= 2 ? 2 : 1;
+      return {
+        ...b,
+        missBonus,
+        weight: base + missBonus,
+      };
+    });
+
+  rt.biddingAgents = [];
+  rt.bids = results.map((b) => ({
+    agentName: b.agentName,
+    want: b.want,
+    priority: b.priority,
+    weight: b.want ? (b.priority >= 2 ? 2 : 1) + (Number(rt.missCounts[b.agentName]) || 0) : 0,
+    reason: b.reason,
+  }));
+
+  if (raised.length === 0) {
+    if (!isUserInitiated && rt.round > 0) {
+      rt.round = Math.max(0, rt.round - 1);
+    }
+    rt.phase = 'ended';
+    rt.statusText = isUserInitiated
+      ? '自由讨论：本轮暂无成员举手发言'
+      : `自由讨论已自然收口（共接力 ${rt.round} 轮，无人继续举手）`;
+    sendDesktopNotification({
+      kind: 'done',
+      title: `${curGroup.name} · 自由讨论结束`,
+      body: rt.statusText,
+    });
+    return;
+  }
+
+  const winner = pickWeightedBid(raised);
+  if (!winner) return;
+
+  // Update missCounts: winner resets to 0, other raised-hand bidders get +1 pity bonus
+  for (const b of raised) {
+    if (b.agentName === winner.agentName) {
+      rt.missCounts[b.agentName] = 0;
+    } else {
+      rt.missCounts[b.agentName] = (Number(rt.missCounts[b.agentName]) || 0) + 1;
+    }
+  }
+
+  const raisedNames = raised.map((b) => b.agentName).join('、');
+  rt.phase = 'selected';
+  rt.winner = winner.agentName;
+  rt.waveRemaining = 1;
+  rt.waveLastSpeaker = '';
+  rt.waveTriggeredMention = false;
+  rt.statusText =
+    raised.length === 1
+      ? `${roundPrefix} · ${winner.agentName} 举手发言`
+      : `${roundPrefix} · ${raisedNames} 举手 → 🎲 摇中 ${winner.agentName}`;
+
+  const freshTargetIndex = curSession.messages.length;
+  const pSet = getPendingSet(curGroup.id, curSession.id);
+  pSet.add(winner.agentName);
+  setGroupAgentActivity(
+    curGroup.id,
+    curSession.id,
+    winner.agentName,
+    activeGlobalRuns >= MAX_CONCURRENCY ? '排队等待中…' : '中签发言，正在思考…',
+    activeGlobalRuns >= MAX_CONCURRENCY ? 'queued' : 'thinking',
+  );
+  enqueueForAgent(curGroup.id, curSession.id, winner.agentName, (sig) =>
+    runAgentReply(curGroup.id, curSession.id, winner.agentName, freshTargetIndex, 0, null, sig, {
+      generation: expectedGen,
+    }),
+  );
+}
+
 async function runAgentReply(
   groupId,
   sessionId,
@@ -3204,6 +3687,7 @@ async function runAgentReply(
   dispatchDepth = 0,
   reviewContext = null,
   signal = null,
+  freeModeContext = null,
 ) {
   const group = state.groups.find((g) => g.id === groupId);
   if (!group) return;
@@ -3427,6 +3911,9 @@ async function runAgentReply(
   const reviewWakeups = [];
   const abortedByUser = Boolean(res?.aborted);
   const hasAskQuestion = Boolean(parsed?.askQuestion?.questions?.length > 0);
+  let combinedReplyText = '';
+  let freeModeWillContinue = false;
+  let freeModeNextAction = null; // { type: 'mention', targets, targetMsgIndex, generation } | { type: 'bid', excludeAgentName, targetMsgIndex, generation }
   const turnSucceeded = Boolean(
     !circuitBlocked &&
       !abortedByUser &&
@@ -3488,6 +3975,19 @@ async function runAgentReply(
       });
       pushedMsgCount = 1;
       currentMemberState.lastSeenMsgIndex = targetMessageIndex;
+      if (currentGroup.freeMode && freeModeContext) {
+        const rt = getFreeModeRuntime(currentGroup.id, currentSession.id);
+        if (rt.generation === freeModeContext.generation) {
+          rt.waveRemaining = Math.max(0, rt.waveRemaining - 1);
+          rt.phase = 'idle';
+          rt.statusText = `${currentMember.name} 发起了群问卷，等待你填写…`;
+        }
+      }
+      sendDesktopNotification({
+        kind: 'awaiting',
+        title: `待你填写问卷 · ${currentGroup.name}`,
+        body: `${currentMember.name} 发起了「${questionnaire.title}」，点击进入填写`,
+      });
     } else {
     // 2. Extract <group_file ...>...</group_file> blocks from the agent's reply
     const { cleanedText, extractedFiles } = extractGroupFileBlocks(parsed.response);
@@ -3672,7 +4172,7 @@ async function runAgentReply(
       pushedMsgCount++;
     }
 
-    const combinedReplyText = orderedSegments
+    combinedReplyText = orderedSegments
       .filter((s) => s.type === 'text')
       .map((s) => s.text)
       .join('\n');
@@ -3681,9 +4181,62 @@ async function runAgentReply(
     // appended after targetMessageIndex remain visible to this agent on its next turn!
     currentMemberState.lastSeenMsgIndex = targetMessageIndex;
 
-    // Group Admin permission: an admin AI can @-mention other members to wake and assign tasks,
-    // establishing an explicit assignment-review relationship.
-    if (currentMember.isAdmin && combinedReplyText) {
+    if (currentGroup.freeMode && freeModeContext) {
+      const rt = getFreeModeRuntime(currentGroup.id, currentSession.id);
+      if (rt.generation === freeModeContext.generation && !rt.paused) {
+        rt.waveRemaining = Math.max(0, rt.waveRemaining - 1);
+        rt.waveLastSpeaker = currentMember.name;
+        const others = currentGroup.members.filter((m) => m.name !== currentMember.name);
+        const mentionedOthers = combinedReplyText
+          ? findMentionedMembers(combinedReplyText, others)
+          : [];
+
+        if (mentionedOthers.length > 0) {
+          if (rt.round >= rt.maxRounds) {
+            rt.phase = 'exhausted';
+            rt.exhausted = true;
+            rt.statusText = `自由接力已达 ${rt.maxRounds} 轮上限`;
+          } else {
+            rt.round += 1;
+            rt.triggerKind = 'mention';
+            rt.phase = 'selected';
+            rt.winner = mentionedOthers.map((m) => m.name).join('、');
+            rt.waveTriggeredMention = true;
+            rt.waveRemaining += mentionedOthers.length;
+            rt.statusText = `自由接力 ${rt.round}/${rt.maxRounds} · ${currentMember.name} @了 ${rt.winner}`;
+            freeModeWillContinue = true;
+            freeModeNextAction = {
+              type: 'mention',
+              targets: mentionedOthers,
+              targetMsgIndex: currentSession.messages.length,
+              generation: freeModeContext.generation,
+            };
+          }
+        } else if (rt.waveRemaining === 0) {
+          if (rt.waveTriggeredMention) {
+            rt.waveTriggeredMention = false;
+          }
+          if (rt.round >= rt.maxRounds) {
+            rt.phase = 'exhausted';
+            rt.exhausted = true;
+            rt.statusText = `自由接力已达 ${rt.maxRounds} 轮上限`;
+          } else if (others.length > 0) {
+            rt.round += 1;
+            freeModeWillContinue = true;
+            freeModeNextAction = {
+              type: 'bid',
+              excludeAgentName: rt.waveLastSpeaker || currentMember.name,
+              targetMsgIndex: currentSession.messages.length,
+              generation: freeModeContext.generation,
+            };
+          } else {
+            rt.phase = 'ended';
+            rt.statusText = '自由讨论结束';
+          }
+        }
+      }
+    } else if (currentMember.isAdmin && combinedReplyText) {
+      // Standard mode: Group Admin permission to @-mention other members to wake and assign tasks
       const others = currentGroup.members.filter((m) => m.name !== currentMember.name);
       const mentionedOthers = findMentionedMembers(combinedReplyText, others);
       if (mentionedOthers.length > 0) {
@@ -3691,7 +4244,6 @@ async function runAgentReply(
           dispatchedTargets = mentionedOthers;
           dispatchTargetMsgIndex = currentSession.messages.length;
           const assigneeNames = mentionedOthers.map((t) => t.name);
-          // Replace any older uncompleted review batch from this same admin covering the same assignees
           currentSession.pendingReviews = currentSession.pendingReviews
             .map((batch) => {
               if (batch.adminName !== currentMember.name) return batch;
@@ -3722,6 +4274,23 @@ async function runAgentReply(
           });
         }
       }
+    }
+    if (dispatchedTargets.length === 0 && !freeModeWillContinue) {
+      const rt = currentGroup.freeMode
+        ? freeModeRuntimeBySession.get(getFreeModeKey(currentGroup.id, currentSession.id))
+        : null;
+      const snippet =
+        rt?.exhausted
+          ? `自由讨论已达 ${rt.maxRounds} 轮上限，等待你查看或继续`
+          : combinedReplyText.trim() ||
+            (attachments.length > 0
+              ? `已发送文件：${attachments.map((a) => a.name).join('、')}`
+              : '已完成回复');
+      sendDesktopNotification({
+        kind: 'done',
+        title: `${currentGroup.name} · ${currentMember.name}`,
+        body: snippet,
+      });
     }
     }
   } else if (abortedByUser) {
@@ -3769,6 +4338,11 @@ async function runAgentReply(
       error: true,
     });
     pushedMsgCount = 1;
+    sendDesktopNotification({
+      kind: 'error',
+      title: `${currentGroup.name} · ${currentMember.name} 执行异常`,
+      body: errMsg,
+    });
   }
 
   // Check if this member's reply fulfills an active assignment-review relationship.
@@ -3875,6 +4449,41 @@ async function runAgentReply(
         sig,
       ),
     );
+  }
+
+  if (freeModeNextAction) {
+    if (freeModeNextAction.type === 'mention') {
+      for (const target of freeModeNextAction.targets) {
+        pSet.add(target.name);
+        setGroupAgentActivity(
+          currentGroup.id,
+          currentSession.id,
+          target.name,
+          `被 ${currentMember.name} @，正在思考…`,
+          'thinking',
+        );
+        enqueueForAgent(currentGroup.id, currentSession.id, target.name, (sig) =>
+          runAgentReply(
+            currentGroup.id,
+            currentSession.id,
+            target.name,
+            freeModeNextAction.targetMsgIndex,
+            0,
+            null,
+            sig,
+            { generation: freeModeNextAction.generation },
+          ),
+        );
+      }
+    } else if (freeModeNextAction.type === 'bid') {
+      // Kick off lightweight bidding round asynchronously (sets phase='bidding' immediately!)
+      startFreeModeBidding(currentGroup.id, currentSession.id, {
+        expectedGen: freeModeNextAction.generation,
+        targetMessageIndex: freeModeNextAction.targetMsgIndex,
+        excludeAgentName: freeModeNextAction.excludeAgentName,
+        isUserInitiated: false,
+      });
+    }
   }
 }
 
@@ -4649,6 +5258,11 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
         timestamp: now,
         error: false,
       });
+      sendDesktopNotification({
+        kind: 'awaiting',
+        title: `待你填写问卷 · ${currentDm.agentName}`,
+        body: `${currentDm.agentName} 发起了「${questionnaire.title}」，点击进入填写`,
+      });
     } else {
     const turnCreatedFiles = [];
     const seenKeys = new Set();
@@ -4821,6 +5435,20 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
         });
       }
     }
+    const dmSnippet =
+      finalDmSegments
+        .filter((s) => s.type === 'text')
+        .map((s) => s.text)
+        .join(' ')
+        .trim() ||
+      (nonImageAttachments.length > 0
+        ? `已创建文件：${nonImageAttachments.map((a) => a.name).join('、')}`
+        : '已完成回复');
+    sendDesktopNotification({
+      kind: 'done',
+      title: `私聊 · ${currentDm.agentName}`,
+      body: dmSnippet,
+    });
     }
   } else if (abortedByUser) {
     currentSession.messages.push({
@@ -4861,6 +5489,11 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
       text: `[调用失败] ${errMsg}${cbNote}`,
       timestamp: now,
       error: true,
+    });
+    sendDesktopNotification({
+      kind: 'error',
+      title: `私聊 · ${currentDm.agentName} 执行异常`,
+      body: errMsg,
     });
   }
 
@@ -5128,6 +5761,7 @@ function getPublicState() {
     activeGroupId: activeGroup.id,
     activeDmId: activeDmObj ? activeDmObj.id : state.activeDmId || null,
     defaultUnrestrictedMode: Boolean(state.defaultUnrestrictedMode),
+    notificationsEnabled: state.notificationsEnabled !== false,
     chatList,
     groups: sortedGroups,
     activeGroup: {
@@ -5135,6 +5769,8 @@ function getPublicState() {
       name: activeGroup.name,
       workspaceDir: activeGroup.workspaceDir || '',
       unrestrictedMode: Boolean(activeGroup.unrestrictedMode),
+      freeMode: Boolean(activeGroup.freeMode),
+      freeModeStatus: serializeFreeModeStatus(activeGroup.id, activeGroupSession.id),
       announcement: activeGroup.announcement || '',
       activeSessionId: activeGroupSession.id,
       sessions: sortedGroupSessions,
@@ -5840,6 +6476,48 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'gc_set_notifications_enabled',
+      title: 'Toggle desktop notification and sound alerts',
+      description: 'Internal app tool to enable or disable Windows desktop notifications and ringtone alerts.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          enabled: { type: 'boolean' },
+        },
+        required: ['enabled'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_set_free_mode',
+      title: 'Toggle free discussion mode for a group',
+      description: 'Internal app tool to enable or disable democratic free discussion mode (bidding + weighted dice when no @mention; direct wakeup when @mentioned; max 6 autonomous relay rounds).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          enabled: { type: 'boolean' },
+        },
+        required: ['enabled'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_free_mode_control',
+      title: 'Pause or continue free discussion relay',
+      description: 'Internal app tool to pause an active free discussion relay or continue for another 6 rounds.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          sessionId: { type: 'string' },
+          action: { type: 'string', enum: ['pause', 'continue'] },
+        },
+        required: ['action'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ],
 }));
 
@@ -6275,6 +6953,72 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     saveState();
 
     const mentioned = findMentionedMembers(text, group.members);
+
+    if (group.freeMode) {
+      const rt = resetFreeModeSession(group.id, session.id);
+      if (mentioned.length > 0) {
+        // Rule: @mentions bypass bidding/dice and wake all and ONLY mentioned members simultaneously
+        rt.triggerKind = 'mention';
+        rt.phase = 'selected';
+        rt.winner = mentioned.map((m) => m.name).join('、');
+        rt.waveRemaining = mentioned.length;
+        rt.waveLastSpeaker = '';
+        rt.waveTriggeredMention = false;
+        rt.statusText = `已定向 @${rt.winner}（不抽签，直接唤起）`;
+
+        const pSet = getPendingSet(group.id, session.id);
+        for (const member of mentioned) {
+          pSet.add(member.name);
+          setGroupAgentActivity(
+            group.id,
+            session.id,
+            member.name,
+            activeGlobalRuns >= MAX_CONCURRENCY ? '排队等待中…' : '正在思考…',
+            activeGlobalRuns >= MAX_CONCURRENCY ? 'queued' : 'thinking',
+          );
+          enqueueForAgent(group.id, session.id, member.name, (sig) =>
+            runAgentReply(group.id, session.id, member.name, targetMessageIndex, 0, null, sig, {
+              generation: rt.generation,
+            }),
+          );
+        }
+        return {
+          content: [{ type: 'text', text: `Sent message to ${mentioned.map((t) => t.name).join(', ')}` }],
+          structuredContent: getPublicState(),
+        };
+      }
+
+      if (group.members.length === 1) {
+        const onlyMember = group.members[0];
+        rt.waveRemaining = 1;
+        const pSet = getPendingSet(group.id, session.id);
+        pSet.add(onlyMember.name);
+        setGroupAgentActivity(group.id, session.id, onlyMember.name, '正在思考…', 'thinking');
+        enqueueForAgent(group.id, session.id, onlyMember.name, (sig) =>
+          runAgentReply(group.id, session.id, onlyMember.name, targetMessageIndex, 0, null, sig, {
+            generation: rt.generation,
+          }),
+        );
+        return {
+          content: [{ type: 'text', text: `Sent message to ${onlyMember.name}` }],
+          structuredContent: getPublicState(),
+        };
+      }
+
+      // No @mention & 2+ members -> democratic bidding + weighted dice!
+      startFreeModeBidding(group.id, session.id, {
+        expectedGen: rt.generation,
+        targetMessageIndex,
+        excludeAgentName: '',
+        isUserInitiated: true,
+      });
+
+      return {
+        content: [{ type: 'text', text: 'Started free-mode bidding round' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
     const targets = mentioned.length > 0 ? mentioned : [...group.members];
 
     const pSet = getPendingSet(group.id, session.id);
@@ -7249,6 +7993,96 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 
+  if (name === 'gc_set_free_mode') {
+    const group = getGroup(args.groupId);
+    const activeSession = getGroupSession(group);
+    const enabled = Boolean(args.enabled);
+    const prev = Boolean(group.freeMode);
+    if (prev !== enabled) {
+      const now = Date.now();
+      group.freeMode = enabled;
+      if (!enabled) {
+        for (const s of group.sessions || []) {
+          resetFreeModeSession(group.id, s.id);
+        }
+      }
+      activeSession.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: enabled
+          ? `已开启自由讨论模式（带 @ 直接唤起对应成员；不带 @ 则举手摇色子轮流接力，最多 ${FREE_MODE_MAX_ROUNDS} 轮）`
+          : '已关闭自由讨论模式（恢复常规群聊模式）',
+        timestamp: now,
+      });
+      activeSession.updatedAt = now;
+      group.updatedAt = now;
+      saveState();
+    }
+    return {
+      content: [{ type: 'text', text: `Set freeMode=${enabled}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
+  if (name === 'gc_free_mode_control') {
+    const group = getGroup(args.groupId);
+    const session = getGroupSession(group, args.sessionId);
+    const action = String(args.action || '').trim();
+    const rt = getFreeModeRuntime(group.id, session.id);
+
+    if (action === 'pause') {
+      abortFreeModeBidding(rt);
+      rt.generation += 1;
+      rt.paused = true;
+      rt.phase = 'paused';
+      rt.biddingAgents = [];
+      rt.statusText = '已暂停自由接力（可点击继续或直接发言）';
+      return {
+        content: [{ type: 'text', text: 'Paused free discussion relay' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    if (action === 'continue') {
+      if (!group.freeMode || group.members.length === 0) {
+        return {
+          content: [{ type: 'text', text: 'Free mode not enabled or no members' }],
+          structuredContent: getPublicState(),
+        };
+      }
+      const freshRt = resetFreeModeSession(group.id, session.id, { keepMissCounts: true });
+      freshRt.round = 1;
+      const lastAgentMsg = [...(session.messages || [])]
+        .reverse()
+        .find((m) => m.role === 'agent' && !m.error);
+      const excludeName =
+        group.members.length > 1 && lastAgentMsg?.sender ? lastAgentMsg.sender : '';
+      startFreeModeBidding(group.id, session.id, {
+        expectedGen: freshRt.generation,
+        targetMessageIndex: session.messages.length,
+        excludeAgentName: excludeName,
+        isUserInitiated: false,
+      });
+      return {
+        content: [{ type: 'text', text: 'Continued free discussion for +6 rounds' }],
+        structuredContent: getPublicState(),
+      };
+    }
+
+    throw new Error(`Unsupported free mode action: ${action}`);
+  }
+
+  if (name === 'gc_set_notifications_enabled') {
+    const enabled = Boolean(args.enabled);
+    state.notificationsEnabled = enabled;
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Set notificationsEnabled=${enabled}` }],
+      structuredContent: getPublicState(),
+    };
+  }
+
   if (name === 'gc_set_unrestricted_mode') {
     const scope = String(args.scope || 'group');
     const enabled = Boolean(args.enabled);
@@ -7469,6 +8303,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     const targetMember = group.members.find((m) => m.name === targetAgentName);
     if (targetMember) {
+      let fmCtx = null;
+      if (group.freeMode) {
+        const rt = resetFreeModeSession(group.id, session.id);
+        rt.waveRemaining = 1;
+        fmCtx = { generation: rt.generation };
+      }
       const pSet = getPendingSet(group.id, session.id);
       pSet.add(targetMember.name);
       setGroupAgentActivity(
@@ -7479,7 +8319,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         'thinking',
       );
       enqueueForAgent(group.id, session.id, targetMember.name, (sig) =>
-        runAgentReply(group.id, session.id, targetMember.name, targetMessageIndex, 0, null, sig),
+        runAgentReply(group.id, session.id, targetMember.name, targetMessageIndex, 0, null, sig, fmCtx),
       );
     }
 

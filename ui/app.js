@@ -23,6 +23,8 @@ const uiState = {
     name: 'Agent 群聊',
     workspaceDir: '',
     unrestrictedMode: false,
+    freeMode: false,
+    freeModeStatus: null,
     announcement: '',
     activeSessionId: '',
     sessions: [],
@@ -34,6 +36,7 @@ const uiState = {
     pendingPermissions: [],
   },
   activeDm: null,
+  notificationsEnabled: true,
   hasAnyPending: false,
   availableAgents: [],
   agentAvatars: {},
@@ -360,6 +363,8 @@ function updateState(next) {
       name: next.activeGroup.name || 'Agent 群聊',
       workspaceDir: typeof next.activeGroup.workspaceDir === 'string' ? next.activeGroup.workspaceDir : '',
       unrestrictedMode: Boolean(next.activeGroup.unrestrictedMode),
+      freeMode: Boolean(next.activeGroup.freeMode),
+      freeModeStatus: next.activeGroup.freeModeStatus || null,
       announcement: typeof next.activeGroup.announcement === 'string' ? next.activeGroup.announcement : '',
       activeSessionId: next.activeGroup.activeSessionId || '',
       sessions: Array.isArray(next.activeGroup.sessions) ? next.activeGroup.sessions : [],
@@ -381,11 +386,15 @@ function updateState(next) {
   if ('activeDm' in next) {
     uiState.activeDm = next.activeDm || null;
   }
+  if (typeof next.notificationsEnabled === 'boolean') {
+    uiState.notificationsEnabled = next.notificationsEnabled;
+  }
 
   uiState.hasAnyPending = Boolean(
     next.hasAnyPending ||
       uiState.activeGroup.pendingAgents.length > 0 ||
       uiState.activeGroup.pendingPermissions.length > 0 ||
+      uiState.activeGroup.freeModeStatus?.phase === 'bidding' ||
       uiState.activeDm?.activeSession?.isPending ||
       (uiState.activeDm?.activeSession?.pendingPermissions || []).length > 0,
   );
@@ -601,6 +610,52 @@ async function setUnrestrictedMode(scope, enabled) {
     }
   } catch (err) {
     setComposerError(`切换无限制模式失败：${err?.message || '未知错误'}`);
+  }
+}
+
+async function setNotificationsEnabled(enabled) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_set_notifications_enabled',
+      arguments: { enabled: Boolean(enabled) },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch (err) {
+    setComposerError(`切换桌面通知失败：${err?.message || '未知错误'}`);
+  }
+}
+
+async function setFreeMode(enabled) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_set_free_mode',
+      arguments: { groupId: uiState.activeGroupId, enabled: Boolean(enabled) },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch (err) {
+    setComposerError(`切换自由讨论模式失败：${err?.message || '未知错误'}`);
+  }
+}
+
+async function controlFreeMode(action) {
+  try {
+    const res = await app.callServerTool({
+      name: 'gc_free_mode_control',
+      arguments: {
+        groupId: uiState.activeGroupId,
+        sessionId: uiState.activeGroup?.activeSessionId || '',
+        action,
+      },
+    });
+    if (res?.structuredContent) {
+      updateState(res.structuredContent);
+    }
+  } catch (err) {
+    setComposerError(`操作自由接力失败：${err?.message || '未知错误'}`);
   }
 }
 
@@ -1814,6 +1869,7 @@ function mountShell() {
           <section class="wx-chat-col">
             <main class="wx-message-list" id="message-list"></main>
             <div class="wx-permission-bar" id="permission-bar"></div>
+            <div class="wx-freemode-bar" id="freemode-bar"></div>
             <div class="wx-typing" id="typing-bar"></div>
             <footer class="wx-composer" id="wx-composer">
               <div class="wx-mention-popup" id="wx-mention-popup"></div>
@@ -1874,12 +1930,32 @@ function mountShell() {
                 </div>
               </div>
               <div class="wx-divider"></div>
+              <div class="wx-switch-box" id="wx-group-freemode-box" title="开启后：带 @ 直接唤起对应成员；不带 @ 则由成员举手摇色子轮流自由接力（无人类插话最多 6 轮）">
+                <div class="wx-switch-text">
+                  <div class="wx-section-title">自由讨论模式</div>
+                  <div class="wx-switch-desc">不带 @ 举手摇色子 · 最多 6 轮</div>
+                </div>
+                <button class="wx-switch" id="wx-group-freemode-toggle" type="button" role="switch" aria-checked="false" aria-label="自由讨论模式">
+                  <span class="wx-switch-knob"></span>
+                </button>
+              </div>
+              <div class="wx-divider"></div>
               <div class="wx-switch-box" id="wx-group-unrestricted-box" title="开启后默认自动通过所有权限申请，新建群聊也将默认开启">
                 <div class="wx-switch-text">
                   <div class="wx-section-title">无限制模式</div>
                   <div class="wx-switch-desc">自动通过所有权限申请</div>
                 </div>
                 <button class="wx-switch" id="wx-group-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
+                  <span class="wx-switch-knob"></span>
+                </button>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-switch-box" id="wx-group-notify-box" title="工作完成、问卷或权限待回应时弹出 Windows 通知并发出铃声">
+                <div class="wx-switch-text">
+                  <div class="wx-section-title">桌面通知与铃声</div>
+                  <div class="wx-switch-desc">完成或待回应时提醒</div>
+                </div>
+                <button class="wx-switch on" id="wx-group-notify-toggle" type="button" role="switch" aria-checked="true" aria-label="桌面通知与铃声">
                   <span class="wx-switch-knob"></span>
                 </button>
               </div>
@@ -1921,6 +1997,16 @@ function mountShell() {
                   <div class="wx-switch-desc">自动通过所有权限申请</div>
                 </div>
                 <button class="wx-switch" id="wx-dm-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
+                  <span class="wx-switch-knob"></span>
+                </button>
+              </div>
+              <div class="wx-divider"></div>
+              <div class="wx-switch-box" id="wx-dm-notify-box" title="工作完成、问卷或权限待回应时弹出 Windows 通知并发出铃声">
+                <div class="wx-switch-text">
+                  <div class="wx-section-title">桌面通知与铃声</div>
+                  <div class="wx-switch-desc">完成或待回应时提醒</div>
+                </div>
+                <button class="wx-switch on" id="wx-dm-notify-toggle" type="button" role="switch" aria-checked="true" aria-label="桌面通知与铃声">
                   <span class="wx-switch-knob"></span>
                 </button>
               </div>
@@ -2038,8 +2124,16 @@ function mountShell() {
     renderModal();
   });
 
+  document.getElementById('wx-group-freemode-box').addEventListener('click', () => {
+    setFreeMode(!uiState.activeGroup.freeMode);
+  });
+
   document.getElementById('wx-group-unrestricted-box').addEventListener('click', () => {
     setUnrestrictedMode('group', !uiState.activeGroup.unrestrictedMode);
+  });
+
+  document.getElementById('wx-group-notify-box').addEventListener('click', () => {
+    setNotificationsEnabled(!uiState.notificationsEnabled);
   });
 
   document.getElementById('wx-dm-workspace-box').addEventListener('click', () => {
@@ -2051,6 +2145,10 @@ function mountShell() {
   document.getElementById('wx-dm-unrestricted-box').addEventListener('click', () => {
     if (!uiState.activeDm) return;
     setUnrestrictedMode('dm', !uiState.activeDm.unrestrictedMode);
+  });
+
+  document.getElementById('wx-dm-notify-box').addEventListener('click', () => {
+    setNotificationsEnabled(!uiState.notificationsEnabled);
   });
 
   document.getElementById('wx-open-files-dir-btn').addEventListener('click', () => {
@@ -2345,7 +2443,14 @@ function renderTopbar() {
       titleWrap.title = '点击修改群名称';
     }
     if (titleEditBtn) titleEditBtn.style.display = 'inline-flex';
-    if (badgeEl) badgeEl.style.display = 'none';
+    if (badgeEl) {
+      if (uiState.activeGroup.freeMode) {
+        badgeEl.textContent = '自由模式';
+        badgeEl.style.display = 'inline-block';
+      } else {
+        badgeEl.style.display = 'none';
+      }
+    }
     if (toggleRightBtn) toggleRightBtn.title = '群成员与群文件';
     if (composer) composer.placeholder = '输入消息，输入 @ 可选择群成员，Enter 发送';
   }
@@ -2479,12 +2584,24 @@ function renderRightSidebar() {
     }
   }
 
-  // Render Group Unrestricted Mode switch
+  // Render Group Free Mode, Unrestricted Mode & Notification switches
+  const grpFreeBtn = document.getElementById('wx-group-freemode-toggle');
+  if (grpFreeBtn) {
+    const on = Boolean(uiState.activeGroup.freeMode);
+    grpFreeBtn.classList.toggle('on', on);
+    grpFreeBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
   const grpUnresBtn = document.getElementById('wx-group-unrestricted-toggle');
   if (grpUnresBtn) {
     const on = Boolean(uiState.activeGroup.unrestrictedMode);
     grpUnresBtn.classList.toggle('on', on);
     grpUnresBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+  const grpNotifyBtn = document.getElementById('wx-group-notify-toggle');
+  if (grpNotifyBtn) {
+    const on = Boolean(uiState.notificationsEnabled);
+    grpNotifyBtn.classList.toggle('on', on);
+    grpNotifyBtn.setAttribute('aria-checked', on ? 'true' : 'false');
   }
 
   // Render Group Sessions
@@ -2628,6 +2745,12 @@ function renderDmRightSidebar() {
     const on = Boolean(dm.unrestrictedMode);
     dmUnresBtn.classList.toggle('on', on);
     dmUnresBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+  const dmNotifyBtn = document.getElementById('wx-dm-notify-toggle');
+  if (dmNotifyBtn) {
+    const on = Boolean(uiState.notificationsEnabled);
+    dmNotifyBtn.classList.toggle('on', on);
+    dmNotifyBtn.setAttribute('aria-checked', on ? 'true' : 'false');
   }
 
   // Render Sessions
@@ -3181,6 +3304,64 @@ function renderPermissionBar() {
       setUnrestrictedMode(scope, true);
     });
   });
+}
+
+function renderFreeModeBar() {
+  const bar = document.getElementById('freemode-bar');
+  if (!bar) return;
+
+  if (uiState.activeChatType !== 'group' || !uiState.activeGroup?.freeMode) {
+    bar.innerHTML = '';
+    bar.classList.remove('active');
+    return;
+  }
+
+  const st = uiState.activeGroup.freeModeStatus;
+  if (!st || st.phase === 'idle' || !st.statusText) {
+    bar.innerHTML = '';
+    bar.classList.remove('active');
+    return;
+  }
+
+  const bidsTip =
+    Array.isArray(st.bids) && st.bids.length > 0
+      ? st.bids
+          .map((b) =>
+            b.want
+              ? `${b.agentName}：举手(权重${b.weight}${b.reason ? `，${b.reason}` : ''})`
+              : `${b.agentName}：未举手${b.reason ? `(${b.reason})` : ''}`,
+          )
+          .join('\n')
+      : st.statusText;
+
+  const isRunning =
+    st.phase === 'bidding' ||
+    (st.phase === 'selected' && uiState.activeGroup.pendingAgents.length > 0);
+  const canContinue = st.phase === 'exhausted' || st.phase === 'paused';
+
+  bar.classList.add('active');
+  bar.innerHTML = `
+    <div class="wx-freemode-pill phase-${escapeHtml(st.phase)}" title="${escapeHtml(bidsTip)}">
+      <span class="wx-freemode-dot"></span>
+      <span class="wx-freemode-text">${escapeHtml(st.statusText)}</span>
+      ${
+        isRunning
+          ? `<button class="wx-freemode-btn danger" id="wx-freemode-pause-btn" type="button">暂停接力</button>`
+          : canContinue
+            ? `<button class="wx-freemode-btn primary" id="wx-freemode-continue-btn" type="button">继续 +${st.maxRounds || 6} 轮</button>`
+            : ''
+      }
+    </div>
+  `;
+
+  const pauseBtn = bar.querySelector('#wx-freemode-pause-btn');
+  if (pauseBtn) {
+    pauseBtn.addEventListener('click', () => controlFreeMode('pause'));
+  }
+  const contBtn = bar.querySelector('#wx-freemode-continue-btn');
+  if (contBtn) {
+    contBtn.addEventListener('click', () => controlFreeMode('continue'));
+  }
 }
 
 function renderTypingBar() {
@@ -4476,6 +4657,7 @@ function render() {
   renderRightSidebar();
   renderMessages();
   renderPermissionBar();
+  renderFreeModeBar();
   renderTypingBar();
   const isEditingInModal =
     (uiState.modal === 'preview_file' && uiState.editingFileSummary) ||
