@@ -1,18 +1,54 @@
 {
-  "name": "agent-group-chat",
+  "name": "dsh-agent-group-chat",
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./engine": "./lib/engine.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "ui/dist",
+    "assets",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "description": "WeChat-style multi-agent group chat & direct messaging plugin for DeepSeek Harness (DSH), powered natively by in-process Cordis agents & LLM services.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "agent-group-chat",
+    "multi-agent",
+    "group-chat",
+    "wechat"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DaoShiLao8official/agent-wechat.git"
+  },
+  "author": "DaoShiLao8official",
   "license": "MIT",
   "scripts": {
     "build:ui": "node ui/build.mjs"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1"
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "latest",
     "esbuild": "^0.25.0",
-    "katex": "^0.19.1"
+    "katex": "^0.19.1",
+    "zod": "^4.2.0"
   }
 }

@@ -24,6 +24,7 @@ const uiState = {
     workspaceDir: '',
     unrestrictedMode: false,
     freeMode: false,
+    freeModeMaxRounds: 6,
     freeModeStatus: null,
     announcement: '',
     activeSessionId: '',
@@ -72,7 +73,7 @@ const uiState = {
   mentionQuery: '',
   mentionActiveIdx: 0,
   mentionCandidates: [],
-  modal: null, // null | 'invite' | 'add_friend' | 'agent_card' | 'create_group' | 'rename_group' | 'questionnaire' | 'upload_file' | 'preview_file' | 'edit_announcement' | 'edit_workspace'
+  modal: null, // null | 'invite' | 'add_friend' | 'agent_card' | 'create_group' | 'rename_group' | 'questionnaire' | 'free_mode_config' | 'upload_file' | 'preview_file' | 'edit_announcement' | 'edit_workspace'
   workspaceModalScope: 'group', // 'group' | 'dm'
   renameGroupId: '',
   activeQuestionnaire: null, // { scope, messageId, questionnaireId }
@@ -364,6 +365,7 @@ function updateState(next) {
       workspaceDir: typeof next.activeGroup.workspaceDir === 'string' ? next.activeGroup.workspaceDir : '',
       unrestrictedMode: Boolean(next.activeGroup.unrestrictedMode),
       freeMode: Boolean(next.activeGroup.freeMode),
+      freeModeMaxRounds: Number(next.activeGroup.freeModeMaxRounds) || 6,
       freeModeStatus: next.activeGroup.freeModeStatus || null,
       announcement: typeof next.activeGroup.announcement === 'string' ? next.activeGroup.announcement : '',
       activeSessionId: next.activeGroup.activeSessionId || '',
@@ -656,6 +658,23 @@ async function controlFreeMode(action) {
     }
   } catch (err) {
     setComposerError(`操作自由接力失败：${err?.message || '未知错误'}`);
+  }
+}
+
+async function saveFreeModeConfig(maxRounds) {
+  const res = await app.callServerTool({
+    name: 'gc_update_free_mode_config',
+    arguments: {
+      groupId: uiState.activeGroupId,
+      maxRounds,
+    },
+  });
+  if (res?.isError) {
+    throw new Error(res.content?.[0]?.text || '保存配置失败');
+  }
+  if (res?.structuredContent) {
+    uiState.modal = null;
+    updateState(res.structuredContent);
   }
 }
 
@@ -1140,25 +1159,7 @@ function toFileUri(filePath) {
   return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
 }
 
-async function openAgentConfigFile(agentName, filePath) {
-  // 1. Try opening directly inside Antigravity's built-in file tab (works in aux_pane)
-  if (filePath) {
-    try {
-      const res = await app.request(
-        {
-          method: 'com.google.antigravity/toggle-aux-pane',
-          params: { tabType: 'fileView', uri: toFileUri(filePath) },
-        },
-        z.object({ isError: z.boolean().optional() }).passthrough(),
-      );
-      if (res && !res.isError) {
-        return;
-      }
-    } catch {
-      // Fallback for global view or hosts without toggle-aux-pane
-    }
-  }
-  // 2. Fallback: open the .md file in the local editor via server tool
+async function openAgentConfigFile(agentName, _filePath) {
   await app.callServerTool({
     name: 'gc_open_agent_file',
     arguments: { agentName },
@@ -1167,12 +1168,14 @@ async function openAgentConfigFile(agentName, filePath) {
 
 const EFFORT_LABELS = {
   '': '默认（跟随模型）',
+  off: 'Off（关闭思考）',
   none: 'None（关闭思考）',
   low: 'Low（低）',
   medium: 'Medium（中）',
   high: 'High（高）',
   xhigh: 'XHigh（极高）',
   max: 'Max（最高）',
+  ultra: 'Ultra（超深度）',
 };
 
 function formatModelsUpdatedAt(ts) {
@@ -1930,30 +1933,49 @@ function mountShell() {
                 </div>
               </div>
               <div class="wx-divider"></div>
-              <div class="wx-switch-box" id="wx-group-freemode-box" title="开启后：带 @ 直接唤起对应成员；不带 @ 则由成员举手摇色子轮流自由接力（无人类插话最多 6 轮）">
-                <div class="wx-switch-text">
+              <div class="wx-switch-box" id="wx-group-freemode-box">
+                <div class="wx-switch-title-row">
                   <div class="wx-section-title">自由讨论模式</div>
-                  <div class="wx-switch-desc">不带 @ 举手摇色子 · 最多 6 轮</div>
+                  <span class="wx-help-tip" id="wx-group-freemode-help" tabindex="0" role="note" aria-label="自由讨论模式说明" data-tooltip="开启后不带 @ 时由成员举手摇色子自由接力讨论（最多 6 轮），带 @ 仍直接唤起对应成员。">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10"></circle>
+                      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+                      <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                    </svg>
+                  </span>
                 </div>
-                <button class="wx-switch" id="wx-group-freemode-toggle" type="button" role="switch" aria-checked="false" aria-label="自由讨论模式">
-                  <span class="wx-switch-knob"></span>
-                </button>
+                <div class="wx-switch-controls">
+                  <button class="wx-switch-gear-btn" id="wx-group-freemode-config-btn" type="button" title="配置自由讨论参数" aria-label="配置自由讨论参数">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="3"></circle>
+                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                    </svg>
+                  </button>
+                  <button class="wx-switch" id="wx-group-freemode-toggle" type="button" role="switch" aria-checked="false" aria-label="自由讨论模式">
+                    <span class="wx-switch-knob"></span>
+                  </button>
+                </div>
               </div>
               <div class="wx-divider"></div>
-              <div class="wx-switch-box" id="wx-group-unrestricted-box" title="开启后默认自动通过所有权限申请，新建群聊也将默认开启">
-                <div class="wx-switch-text">
+              <div class="wx-switch-box" id="wx-group-unrestricted-box">
+                <div class="wx-switch-title-row">
                   <div class="wx-section-title">无限制模式</div>
-                  <div class="wx-switch-desc">自动通过所有权限申请</div>
+                  <span class="wx-help-tip" tabindex="0" role="note" aria-label="无限制模式说明" data-tooltip="开启后自动通过所有权限申请，新建群聊也将默认开启。">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10"></circle>
+                      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+                      <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                    </svg>
+                  </span>
                 </div>
                 <button class="wx-switch" id="wx-group-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
                   <span class="wx-switch-knob"></span>
                 </button>
               </div>
               <div class="wx-divider"></div>
-              <div class="wx-switch-box" id="wx-group-notify-box" title="工作完成、问卷或权限待回应时弹出 Windows 通知并发出铃声">
-                <div class="wx-switch-text">
+              <div class="wx-switch-box" id="wx-group-notify-box">
+                <div class="wx-switch-title-row">
                   <div class="wx-section-title">桌面通知与铃声</div>
-                  <div class="wx-switch-desc">完成或待回应时提醒</div>
                 </div>
                 <button class="wx-switch on" id="wx-group-notify-toggle" type="button" role="switch" aria-checked="true" aria-label="桌面通知与铃声">
                   <span class="wx-switch-knob"></span>
@@ -1991,20 +2013,25 @@ function mountShell() {
                 </div>
               </div>
               <div class="wx-divider"></div>
-              <div class="wx-switch-box" id="wx-dm-unrestricted-box" title="开启后默认自动通过当前私聊的所有权限申请">
-                <div class="wx-switch-text">
+              <div class="wx-switch-box" id="wx-dm-unrestricted-box">
+                <div class="wx-switch-title-row">
                   <div class="wx-section-title">无限制模式</div>
-                  <div class="wx-switch-desc">自动通过所有权限申请</div>
+                  <span class="wx-help-tip" tabindex="0" role="note" aria-label="无限制模式说明" data-tooltip="开启后自动通过当前私聊的所有权限申请。">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10"></circle>
+                      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+                      <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                    </svg>
+                  </span>
                 </div>
                 <button class="wx-switch" id="wx-dm-unrestricted-toggle" type="button" role="switch" aria-checked="false" aria-label="无限制模式">
                   <span class="wx-switch-knob"></span>
                 </button>
               </div>
               <div class="wx-divider"></div>
-              <div class="wx-switch-box" id="wx-dm-notify-box" title="工作完成、问卷或权限待回应时弹出 Windows 通知并发出铃声">
-                <div class="wx-switch-text">
+              <div class="wx-switch-box" id="wx-dm-notify-box">
+                <div class="wx-switch-title-row">
                   <div class="wx-section-title">桌面通知与铃声</div>
-                  <div class="wx-switch-desc">完成或待回应时提醒</div>
                 </div>
                 <button class="wx-switch on" id="wx-dm-notify-toggle" type="button" role="switch" aria-checked="true" aria-label="桌面通知与铃声">
                   <span class="wx-switch-knob"></span>
@@ -2032,6 +2059,7 @@ function mountShell() {
 
       <div id="modal-root"></div>
       <div class="wx-context-menu" id="wx-avatar-context-menu"></div>
+      <div class="wx-floating-tooltip" id="wx-floating-tooltip" role="tooltip"></div>
     </div>
   `;
 
@@ -2124,11 +2152,19 @@ function mountShell() {
     renderModal();
   });
 
-  document.getElementById('wx-group-freemode-box').addEventListener('click', () => {
+  document.getElementById('wx-group-freemode-config-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    uiState.modal = 'free_mode_config';
+    renderModal();
+  });
+
+  document.getElementById('wx-group-freemode-box').addEventListener('click', (e) => {
+    if (e.target.closest('#wx-group-freemode-config-btn') || e.target.closest('.wx-help-tip')) return;
     setFreeMode(!uiState.activeGroup.freeMode);
   });
 
-  document.getElementById('wx-group-unrestricted-box').addEventListener('click', () => {
+  document.getElementById('wx-group-unrestricted-box').addEventListener('click', (e) => {
+    if (e.target.closest('.wx-help-tip')) return;
     setUnrestrictedMode('group', !uiState.activeGroup.unrestrictedMode);
   });
 
@@ -2142,10 +2178,46 @@ function mountShell() {
     renderModal();
   });
 
-  document.getElementById('wx-dm-unrestricted-box').addEventListener('click', () => {
+  document.getElementById('wx-dm-unrestricted-box').addEventListener('click', (e) => {
+    if (e.target.closest('.wx-help-tip')) return;
     if (!uiState.activeDm) return;
     setUnrestrictedMode('dm', !uiState.activeDm.unrestrictedMode);
   });
+
+  // Floating tooltip for circled '?' help icons
+  const floatingTip = document.getElementById('wx-floating-tooltip');
+  const showFloatingTip = (target) => {
+    const text = target?.dataset?.tooltip;
+    if (!floatingTip || !text) return;
+    floatingTip.textContent = text;
+    floatingTip.classList.add('visible');
+    const rect = target.getBoundingClientRect();
+    const tipRect = floatingTip.getBoundingClientRect();
+    const gap = 8;
+    const pad = 8;
+    let left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - tipRect.width - pad));
+    let top = rect.top - tipRect.height - gap;
+    if (top < pad) {
+      top = rect.bottom + gap;
+    }
+    floatingTip.style.left = `${Math.round(left)}px`;
+    floatingTip.style.top = `${Math.round(top)}px`;
+  };
+  const hideFloatingTip = () => {
+    if (floatingTip) floatingTip.classList.remove('visible');
+  };
+  document.querySelectorAll('.wx-help-tip').forEach((el) => {
+    el.addEventListener('mouseenter', () => showFloatingTip(el));
+    el.addEventListener('mouseleave', hideFloatingTip);
+    el.addEventListener('focus', () => showFloatingTip(el));
+    el.addEventListener('blur', hideFloatingTip);
+  });
+  const rightSidebarEl = document.getElementById('wx-sidebar');
+  if (rightSidebarEl) {
+    rightSidebarEl.addEventListener('scroll', hideFloatingTip, { passive: true });
+  }
+  window.addEventListener('blur', hideFloatingTip);
 
   document.getElementById('wx-dm-notify-box').addEventListener('click', () => {
     setNotificationsEnabled(!uiState.notificationsEnabled);
@@ -2590,6 +2662,11 @@ function renderRightSidebar() {
     const on = Boolean(uiState.activeGroup.freeMode);
     grpFreeBtn.classList.toggle('on', on);
     grpFreeBtn.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+  const grpFreeHelp = document.getElementById('wx-group-freemode-help');
+  if (grpFreeHelp) {
+    const maxR = Number(uiState.activeGroup.freeModeMaxRounds) || 6;
+    grpFreeHelp.dataset.tooltip = `开启后不带 @ 时由成员举手摇色子自由接力讨论（最多 ${maxR} 轮），带 @ 仍直接唤起对应成员。`;
   }
   const grpUnresBtn = document.getElementById('wx-group-unrestricted-toggle');
   if (grpUnresBtn) {
@@ -3348,7 +3425,7 @@ function renderFreeModeBar() {
         isRunning
           ? `<button class="wx-freemode-btn danger" id="wx-freemode-pause-btn" type="button">暂停接力</button>`
           : canContinue
-            ? `<button class="wx-freemode-btn primary" id="wx-freemode-continue-btn" type="button">继续 +${st.maxRounds || 6} 轮</button>`
+            ? `<button class="wx-freemode-btn primary" id="wx-freemode-continue-btn" type="button">继续 +${st.maxRounds || uiState.activeGroup.freeModeMaxRounds || 6} 轮</button>`
             : ''
       }
     </div>
@@ -3724,6 +3801,76 @@ function renderModal() {
     modalRoot.innerHTML = '';
     modalRoot.appendChild(backdrop);
     setTimeout(() => textarea.focus(), 0);
+    return;
+  }
+
+  if (uiState.modal === 'free_mode_config') {
+    const currentMax = Number(uiState.activeGroup.freeModeMaxRounds) || 6;
+    card.innerHTML = `
+      <div class="modal-header">
+        <span class="modal-title">自由讨论模式配置</span>
+        <button class="modal-close" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-label">无人类插话最大接力轮数</div>
+        <input id="freemode-max-rounds-input" class="modal-input" type="number" min="1" max="50" step="1" placeholder="输入 1～50 之间的整数" />
+        <div class="modal-hint">开启自由讨论模式后，在无人类插话的情况下，AI 成员之间最多连续接力该轮数即自动暂停（范围 1～50，默认 6 轮）。</div>
+        <div class="modal-error" id="freemode-config-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="modal-btn" id="reset-freemode-cfg-btn" type="button">恢复默认</button>
+        <button class="modal-btn" id="cancel-freemode-cfg-btn" type="button">取消</button>
+        <button class="modal-btn primary" id="save-freemode-cfg-btn" type="button">保存</button>
+      </div>
+    `;
+    card.querySelector('.modal-close').addEventListener('click', close);
+    card.querySelector('#cancel-freemode-cfg-btn').addEventListener('click', close);
+    const numInput = card.querySelector('#freemode-max-rounds-input');
+    const errEl = card.querySelector('#freemode-config-error');
+    const saveBtn = card.querySelector('#save-freemode-cfg-btn');
+    const resetBtn = card.querySelector('#reset-freemode-cfg-btn');
+    numInput.value = String(currentMax);
+
+    const doSave = async (val) => {
+      const parsed = Number(val);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 50) {
+        errEl.textContent = '请输入 1～50 之间的整数';
+        numInput.focus();
+        return;
+      }
+      errEl.textContent = '';
+      saveBtn.disabled = true;
+      resetBtn.disabled = true;
+      saveBtn.textContent = '保存中…';
+      try {
+        await saveFreeModeConfig(parsed);
+      } catch (err) {
+        errEl.textContent = err?.message || '保存失败';
+        saveBtn.disabled = false;
+        resetBtn.disabled = false;
+        saveBtn.textContent = '保存';
+      }
+    };
+
+    saveBtn.addEventListener('click', () => doSave(numInput.value.trim()));
+    resetBtn.addEventListener('click', () => doSave(6));
+    numInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        doSave(numInput.value.trim());
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    });
+
+    backdrop.appendChild(card);
+    modalRoot.innerHTML = '';
+    modalRoot.appendChild(backdrop);
+    setTimeout(() => {
+      numInput.focus();
+      numInput.select();
+    }, 0);
     return;
   }
 
@@ -4223,7 +4370,7 @@ function renderModal() {
         : uiState.defaultEfforts;
 
     const modelOptionsHtml = [
-      `<option value=""${currentModel === '' ? ' selected' : ''}>默认（跟随 agy 配置）</option>`,
+      `<option value=""${currentModel === '' ? ' selected' : ''}>默认（跟随 DSH 配置）</option>`,
       ...uiState.availableModels.map(
         (m) =>
           `<option value="${escapeHtml(m.id)}"${currentModel === m.id ? ' selected' : ''}>${escapeHtml(m.label)}</option>`,
@@ -4260,7 +4407,7 @@ function renderModal() {
             <select id="card-model-select" class="wx-card-select"${uiState.modelsLoading ? ' disabled' : ''}>
               ${modelOptionsHtml}
             </select>
-            <button id="card-model-refresh-btn" class="wx-card-refresh-btn" type="button" title="从本地 agy CLI 拉取最新模型列表"${uiState.modelsLoading ? ' disabled' : ''}>${uiState.modelsLoading ? '刷新中…' : '刷新'}</button>
+            <button id="card-model-refresh-btn" class="wx-card-refresh-btn" type="button" title="从 DeepSeek Harness 拉取最新模型列表"${uiState.modelsLoading ? ' disabled' : ''}>${uiState.modelsLoading ? '刷新中…' : '刷新'}</button>
           </div>
           <div class="wx-card-config-row">
             <label class="wx-card-config-label" for="card-effort-select">思考强度</label>
@@ -4539,8 +4686,8 @@ function renderModal() {
       body.innerHTML = `
         <div class="modal-empty">
           暂未发现 Custom Agent。<br/>
-          请先在以下目录创建角色 <code>.md</code> 文件：
-          <br/><code>${escapeHtml(uiState.agentsDir || '~/.gemini/config/agents')}</code>
+          请先在以下目录创建角色 <code>.md</code> 或 <code>.toml</code> 文件：
+          <br/><code>${escapeHtml(uiState.agentsDir || '~/.dsh/agents')}</code>
         </div>
       `;
     } else {
@@ -4596,8 +4743,8 @@ function renderModal() {
     body.innerHTML = `
       <div class="modal-empty">
         暂未发现 Custom Agent。<br/>
-        请先在以下目录创建角色 <code>.md</code> 文件：
-        <br/><code>${escapeHtml(uiState.agentsDir || '~/.gemini/config/agents')}</code>
+        请先在以下目录创建角色 <code>.md</code> 或 <code>.toml</code> 文件：
+        <br/><code>${escapeHtml(uiState.agentsDir || '~/.dsh/agents')}</code>
       </div>
     `;
   } else {
@@ -4665,6 +4812,7 @@ function render() {
     uiState.modal === 'agent_card' ||
     uiState.modal === 'edit_announcement' ||
     uiState.modal === 'edit_workspace' ||
+    uiState.modal === 'free_mode_config' ||
     uiState.modal === 'rename_group' ||
     uiState.modal === 'questionnaire' ||
     uiState.modal === 'create_group' ||
