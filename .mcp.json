@@ -1,0 +1,41 @@
+{
+  "mcpServers": {
+    "agent_group_chat": {
+      "command": "node",
+      "args": [
+        "./dist/server.mjs"
+      ],
+      "cwd": ".",
+      "default_tools_approval_mode": "approve",
+      "env_vars": [
+        "CODEX_HOME",
+        "CODEX_CLI_PATH",
+        "CODEX_BIN",
+        "CODEX_MCP_NODE_PATH",
+        "CODEX_ELECTRON_RESOURCES_PATH",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "AGENT_GROUP_CHAT_DATA_DIR",
+        "AGENT_GROUP_CHAT_NOTIFY_LOG",
+        "AGENT_GROUP_CHAT_DISABLE_NOTIFY",
+        "AGC_IDLE_TIMEOUT_MS",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "PATH",
+        "WINDIR",
+        "SystemRoot",
+        "COMSPEC",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS"
+      ],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 3600
+    }
+  }
+}

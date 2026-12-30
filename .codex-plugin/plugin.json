@@ -1,0 +1,40 @@
+{
+  "name": "agent-group-chat",
+  "version": "1.0.0",
+  "description": "WeChat-style multi-agent group chat & direct messaging MCP App plugin for OpenAI Codex, powered by local official codex CLI.",
+  "author": {
+    "name": "DaoShiLao8official"
+  },
+  "repository": "https://github.com/DaoShiLao8official/agent-wechat",
+  "license": "MIT",
+  "keywords": [
+    "agent-group-chat",
+    "group-chat",
+    "multi-agent",
+    "mcp-app",
+    "wechat",
+    "codex"
+  ],
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Agent Group Chat",
+    "shortDescription": "WeChat-style multi-agent group chat & DM",
+    "longDescription": "WeChat-style multi-agent group chat & direct messaging MCP App plugin for OpenAI Codex, powered by local official codex CLI (app-server).",
+    "developerName": "DaoShiLao8official",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Open the Agent Group Chat panel",
+      "Show me how to add custom agents to the group",
+      "Open Agent Group Chat"
+    ],
+    "brandColor": "#07C160",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": []
+  }
+}

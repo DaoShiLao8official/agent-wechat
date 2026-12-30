@@ -22,17 +22,19 @@ const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_DISPATCH_DEPTH = 4;
 const FREE_MODE_MAX_ROUNDS = 6;
-const FREE_MODE_BID_MODEL = 'gemini-4-hydrogen-low';
+const FREE_MODE_MIN_ROUNDS = 1;
+const FREE_MODE_MAX_ROUNDS_LIMIT = 50;
+const FREE_MODE_BID_MODEL = 'gpt-6-luna';
 const ADMIN_PROMPT_VERSION = 2;
 const GROUP_FORMAT_VERSION = 4;
-const AGY_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min with ZERO output
-const AGY_MODELS_IDLE_TIMEOUT_MS = 90 * 1000; // 90s with ZERO output
+const CODEX_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 min with ZERO output
+const CODEX_MODELS_IDLE_TIMEOUT_MS = 90 * 1000; // 90s with ZERO output
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_COOLDOWN_MS = 60 * 1000; // 60s cooldown
 const agentCircuitBreakers = new Map(); // key: `${agentName}::${model || 'default'}` -> { consecutiveFailures, openUntil }
 const activeRunHandles = new Map(); // runKey -> AbortController
 const stopGenerations = new Map(); // runKey -> number
-const EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+const EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const MODEL_LOADING_PLACEHOLDER = '加载模型列表中…';
 let cachedModels = null;
 let cachedModelsAt = 0;
@@ -83,14 +85,27 @@ function isImageFile(fileName) {
   return Boolean(IMAGE_MIME_BY_EXT[ext]);
 }
 
+function getCodexHome() {
+  const envHome = String(process.env.CODEX_HOME || '').trim();
+  return envHome || path.join(os.homedir(), '.codex');
+}
+
 function parseArgs(argv) {
-  let dataDir = path.join(__dirname, '.data');
+  let dataDir =
+    String(process.env.AGENT_GROUP_CHAT_DATA_DIR || '').trim() ||
+    path.join(getCodexHome(), 'plugin_data', 'agent-group-chat');
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith('--data-dir=')) {
-      dataDir = arg.slice('--data-dir='.length);
+      const val = arg.slice('--data-dir='.length).trim();
+      if (val && !/\$\{[^}]+\}/.test(val)) {
+        dataDir = val;
+      }
     } else if (arg === '--data-dir' && argv[i + 1]) {
-      dataDir = argv[++i];
+      const val = String(argv[++i] || '').trim();
+      if (val && !/\$\{[^}]+\}/.test(val)) {
+        dataDir = val;
+      }
     }
   }
   return { dataDir };
@@ -275,14 +290,60 @@ function extractAutoSummary(fileName, textContent) {
   return joined.length > 80 ? joined.slice(0, 79) + '…' : joined;
 }
 
-function resolveAgyBinary() {
+function resolveCodexBinary() {
+  const home = os.homedir();
+  const targetTriple =
+    process.platform === 'win32'
+      ? process.arch === 'arm64'
+        ? 'aarch64-pc-windows-msvc'
+        : 'x86_64-pc-windows-msvc'
+      : process.platform === 'darwin'
+        ? process.arch === 'arm64'
+          ? 'aarch64-apple-darwin'
+          : 'x86_64-apple-darwin'
+        : process.arch === 'arm64'
+          ? 'aarch64-unknown-linux-musl'
+          : 'x86_64-unknown-linux-musl';
+  const platformPkg =
+    process.platform === 'win32'
+      ? process.arch === 'arm64'
+        ? '@openai/codex-win32-arm64'
+        : '@openai/codex-win32-x64'
+      : process.platform === 'darwin'
+        ? process.arch === 'arm64'
+          ? '@openai/codex-darwin-arm64'
+          : '@openai/codex-darwin-x64'
+        : process.arch === 'arm64'
+          ? '@openai/codex-linux-arm64'
+          : '@openai/codex-linux-x64';
+  const binName = process.platform === 'win32' ? 'codex.exe' : 'codex';
+
+  const nodeModuleRoots = [
+    path.join(path.dirname(process.execPath), 'node_modules'),
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'node_modules') : null,
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules') : null,
+    '/usr/local/lib/node_modules',
+    '/opt/homebrew/lib/node_modules',
+  ].filter(Boolean);
+
+  const vendorCandidates = [];
+  for (const nmRoot of nodeModuleRoots) {
+    vendorCandidates.push(
+      path.join(nmRoot, '@openai', 'codex', 'node_modules', ...platformPkg.split('/'), 'vendor', targetTriple, 'bin', binName),
+      path.join(nmRoot, ...platformPkg.split('/'), 'vendor', targetTriple, 'bin', binName),
+      path.join(nmRoot, '@openai', 'codex', 'vendor', targetTriple, 'bin', binName),
+    );
+  }
+
   const candidates = [
-    process.env.AGY_BIN,
-    process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
-      : null,
-    path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
-    path.join(os.homedir(), '.local', 'bin', 'agy'),
+    process.env.CODEX_BIN,
+    process.env.CODEX_CLI_PATH,
+    ...vendorCandidates,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs', 'codex.cmd') : null,
+    process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'codex.cmd') : null,
+    path.join(home, '.local', 'bin', binName),
+    '/opt/homebrew/bin/codex',
+    '/usr/local/bin/codex',
   ].filter(Boolean);
 
   for (const candidate of candidates) {
@@ -294,7 +355,7 @@ function resolveAgyBinary() {
       // ignore
     }
   }
-  return 'agy';
+  return 'codex';
 }
 
 function hashColor(name) {
@@ -351,6 +412,132 @@ function parseFrontmatter(rawText) {
   return { meta, body };
 }
 
+function unescapeTomlBasicString(str) {
+  return String(str || '').replace(/\\([btnfr"\\]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})/g, (_, esc) => {
+    if (esc === 'b') return '\b';
+    if (esc === 't') return '\t';
+    if (esc === 'n') return '\n';
+    if (esc === 'f') return '\f';
+    if (esc === 'r') return '\r';
+    if (esc === '"') return '"';
+    if (esc === '\\') return '\\';
+    if (esc.startsWith('u') || esc.startsWith('U')) {
+      const cp = parseInt(esc.slice(1), 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    }
+    return esc;
+  });
+}
+
+function parseAgentToml(rawText) {
+  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  const meta = {};
+  let i = 0;
+  const len = text.length;
+
+  const skipSpaces = () => {
+    while (i < len && (text[i] === ' ' || text[i] === '\t')) i++;
+  };
+  const skipLine = () => {
+    while (i < len && text[i] !== '\n') i++;
+    if (i < len && text[i] === '\n') i++;
+  };
+
+  while (i < len) {
+    skipSpaces();
+    if (i >= len) break;
+    if (text[i] === '\r' || text[i] === '\n') {
+      i++;
+      continue;
+    }
+    if (text[i] === '#') {
+      skipLine();
+      continue;
+    }
+    if (text[i] === '[') {
+      // Stop reading top-level keys once a TOML table section starts
+      break;
+    }
+    const keyStart = i;
+    while (i < len && /[A-Za-z0-9_-]/.test(text[i])) i++;
+    const key = text.slice(keyStart, i).trim();
+    skipSpaces();
+    if (!key || text[i] !== '=') {
+      skipLine();
+      continue;
+    }
+    i++; // consume '='
+    skipSpaces();
+    if (i >= len) break;
+
+    if (text.startsWith('"""', i)) {
+      i += 3;
+      if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
+      else if (text[i] === '\n') i += 1;
+      let val = '';
+      while (i < len) {
+        if (text[i] === '\\' && (text[i + 1] === '\n' || (text[i + 1] === '\r' && text[i + 2] === '\n'))) {
+          i++;
+          while (i < len && (text[i] === '\r' || text[i] === '\n' || text[i] === ' ' || text[i] === '\t')) i++;
+          continue;
+        }
+        if (text.startsWith('"""', i) && text[i - 1] !== '\\') {
+          i += 3;
+          break;
+        }
+        val += text[i++];
+      }
+      meta[key] = unescapeTomlBasicString(val).trim();
+      skipLine();
+    } else if (text.startsWith("'''", i)) {
+      i += 3;
+      if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
+      else if (text[i] === '\n') i += 1;
+      const endIdx = text.indexOf("'''", i);
+      if (endIdx >= 0) {
+        meta[key] = text.slice(i, endIdx).trim();
+        i = endIdx + 3;
+      } else {
+        meta[key] = text.slice(i).trim();
+        i = len;
+      }
+      skipLine();
+    } else if (text[i] === '"') {
+      i++;
+      let val = '';
+      while (i < len && text[i] !== '\n') {
+        if (text[i] === '\\' && i + 1 < len) {
+          val += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i++;
+          break;
+        }
+        val += text[i++];
+      }
+      meta[key] = unescapeTomlBasicString(val).trim();
+      skipLine();
+    } else if (text[i] === "'") {
+      i++;
+      const start = i;
+      while (i < len && text[i] !== "'" && text[i] !== '\n') i++;
+      meta[key] = text.slice(start, i).trim();
+      if (text[i] === "'") i++;
+      skipLine();
+    } else {
+      const start = i;
+      while (i < len && text[i] !== '\n' && text[i] !== '#') i++;
+      meta[key] = text.slice(start, i).trim();
+      skipLine();
+    }
+  }
+
+  const body = (meta.developer_instructions || meta.instructions || meta.prompt || '').trim();
+  return { meta, body };
+}
+
 function collectAgentFiles(dirPath, sourceLabel, results) {
   if (!dirPath || !fs.existsSync(dirPath)) return;
   let entries;
@@ -362,20 +549,32 @@ function collectAgentFiles(dirPath, sourceLabel, results) {
   for (const entry of entries) {
     let filePath = null;
     let fallbackName = null;
-    if (entry.isFile() && entry.name.endsWith('.md')) {
+    let format = 'md';
+    if (entry.isFile() && entry.name.endsWith('.toml')) {
+      filePath = path.join(dirPath, entry.name);
+      fallbackName = entry.name.slice(0, -5);
+      format = 'toml';
+    } else if (entry.isFile() && entry.name.endsWith('.md')) {
       filePath = path.join(dirPath, entry.name);
       fallbackName = entry.name.slice(0, -3);
+      format = 'md';
     } else if (entry.isDirectory()) {
-      const nested = path.join(dirPath, entry.name, 'agent.md');
-      if (fs.existsSync(nested)) {
-        filePath = nested;
+      const nestedToml = path.join(dirPath, entry.name, 'agent.toml');
+      const nestedMd = path.join(dirPath, entry.name, 'agent.md');
+      if (fs.existsSync(nestedToml)) {
+        filePath = nestedToml;
         fallbackName = entry.name;
+        format = 'toml';
+      } else if (fs.existsSync(nestedMd)) {
+        filePath = nestedMd;
+        fallbackName = entry.name;
+        format = 'md';
       }
     }
     if (!filePath) continue;
     try {
       const raw = fs.readFileSync(filePath, 'utf8');
-      const { meta, body } = parseFrontmatter(raw);
+      const { meta, body } = format === 'toml' ? parseAgentToml(raw) : parseFrontmatter(raw);
       const name = (meta.name || fallbackName || '').trim();
       if (!name) continue;
       results.push({
@@ -386,7 +585,11 @@ function collectAgentFiles(dirPath, sourceLabel, results) {
           meta.color && /^#[0-9a-fA-F]{3,8}$/.test(meta.color) ? meta.color : hashColor(name),
         source: sourceLabel,
         filePath,
-        mainAgent: meta.mainAgent === 'true',
+        mainAgent: true,
+        defaultModel: typeof meta.model === 'string' ? meta.model.trim() : '',
+        defaultEffort: typeof meta.model_reasoning_effort === 'string'
+          ? meta.model_reasoning_effort.trim().toLowerCase()
+          : '',
         body,
       });
     } catch {
@@ -397,22 +600,32 @@ function collectAgentFiles(dirPath, sourceLabel, results) {
 
 function scanCustomAgents() {
   const collected = [];
-  const homeDir = os.homedir();
+  const codexHome = getCodexHome();
   const cwd = process.cwd();
 
+  collectAgentFiles(path.join(cwd, '.codex', 'agents'), 'workspace', collected);
   collectAgentFiles(path.join(cwd, '.agents', 'agents'), 'workspace', collected);
-  collectAgentFiles(path.join(homeDir, '.gemini', 'config', 'agents'), 'global', collected);
+  collectAgentFiles(path.join(codexHome, 'agents'), 'global', collected);
 
-  const pluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
-  if (fs.existsSync(pluginsDir)) {
+  const pluginsCacheDir = path.join(codexHome, 'plugins', 'cache');
+  if (fs.existsSync(pluginsCacheDir)) {
     try {
-      for (const pEntry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (!pEntry.isDirectory()) continue;
-        collectAgentFiles(
-          path.join(pluginsDir, pEntry.name, 'agents'),
-          `plugin:${pEntry.name}`,
-          collected,
-        );
+      for (const mpEntry of fs.readdirSync(pluginsCacheDir, { withFileTypes: true })) {
+        if (!mpEntry.isDirectory()) continue;
+        const mpPath = path.join(pluginsCacheDir, mpEntry.name);
+        for (const pEntry of fs.readdirSync(mpPath, { withFileTypes: true })) {
+          if (!pEntry.isDirectory()) continue;
+          const pPath = path.join(mpPath, pEntry.name);
+          collectAgentFiles(path.join(pPath, 'agents'), `plugin:${pEntry.name}`, collected);
+          for (const verEntry of fs.readdirSync(pPath, { withFileTypes: true })) {
+            if (!verEntry.isDirectory()) continue;
+            collectAgentFiles(
+              path.join(pPath, verEntry.name, 'agents'),
+              `plugin:${pEntry.name}`,
+              collected,
+            );
+          }
+        }
       }
     } catch {
       // ignore
@@ -647,6 +860,16 @@ function normalizeGroupSession(s) {
   };
 }
 
+function normalizeFreeModeMaxRounds(val) {
+  const n = Math.floor(Number(val));
+  if (!Number.isFinite(n) || n < FREE_MODE_MIN_ROUNDS) return FREE_MODE_MAX_ROUNDS;
+  return Math.min(FREE_MODE_MAX_ROUNDS_LIMIT, n);
+}
+
+function getGroupFreeModeMaxRounds(group) {
+  return normalizeFreeModeMaxRounds(group?.freeModeMaxRounds);
+}
+
 function makeNewGroup(name = 'Agent 群聊', workspaceDir = '', unrestrictedMode = false) {
   const now = Date.now();
   const firstSession = makeNewGroupSession('默认会话');
@@ -656,6 +879,7 @@ function makeNewGroup(name = 'Agent 群聊', workspaceDir = '', unrestrictedMode
     workspaceDir: typeof workspaceDir === 'string' ? workspaceDir.trim() : '',
     unrestrictedMode: Boolean(unrestrictedMode),
     freeMode: false,
+    freeModeMaxRounds: FREE_MODE_MAX_ROUNDS,
     announcement: '',
     announcementVersion: 0,
     createdAt: now,
@@ -716,6 +940,7 @@ function normalizeGroup(g) {
     workspaceDir: typeof g?.workspaceDir === 'string' ? g.workspaceDir : '',
     unrestrictedMode: Boolean(g?.unrestrictedMode),
     freeMode: Boolean(g?.freeMode),
+    freeModeMaxRounds: normalizeFreeModeMaxRounds(g?.freeModeMaxRounds),
     announcement: typeof g?.announcement === 'string' ? g.announcement : '',
     announcementVersion: Number(g?.announcementVersion) || 0,
     createdAt: g?.createdAt || now,
@@ -1806,12 +2031,14 @@ function getFreeModeKey(groupId, sessionId) {
 
 function getFreeModeRuntime(groupId, sessionId) {
   const key = getFreeModeKey(groupId, sessionId);
+  const group = state.groups.find((g) => g.id === groupId);
+  const configuredMax = getGroupFreeModeMaxRounds(group);
   let rt = freeModeRuntimeBySession.get(key);
   if (!rt) {
     rt = {
       generation: 0,
       round: 0,
-      maxRounds: FREE_MODE_MAX_ROUNDS,
+      maxRounds: configuredMax,
       phase: 'idle', // 'idle' | 'bidding' | 'selected' | 'paused' | 'exhausted' | 'ended'
       paused: false,
       exhausted: false,
@@ -1827,6 +2054,8 @@ function getFreeModeRuntime(groupId, sessionId) {
       abortController: null,
     };
     freeModeRuntimeBySession.set(key, rt);
+  } else {
+    rt.maxRounds = configuredMax;
   }
   return rt;
 }
@@ -1844,10 +2073,11 @@ function abortFreeModeBidding(rt) {
 
 function resetFreeModeSession(groupId, sessionId, { keepMissCounts = false } = {}) {
   const rt = getFreeModeRuntime(groupId, sessionId);
+  const group = state.groups.find((g) => g.id === groupId);
   abortFreeModeBidding(rt);
   rt.generation += 1;
   rt.round = 0;
-  rt.maxRounds = FREE_MODE_MAX_ROUNDS;
+  rt.maxRounds = getGroupFreeModeMaxRounds(group);
   rt.phase = 'idle';
   rt.paused = false;
   rt.exhausted = false;
@@ -1866,11 +2096,13 @@ function resetFreeModeSession(groupId, sessionId, { keepMissCounts = false } = {
 }
 
 function serializeFreeModeStatus(groupId, sessionId) {
+  const group = state.groups.find((g) => g.id === groupId);
+  const configuredMax = getGroupFreeModeMaxRounds(group);
   const rt = freeModeRuntimeBySession.get(getFreeModeKey(groupId, sessionId));
   if (!rt) {
     return {
       round: 0,
-      maxRounds: FREE_MODE_MAX_ROUNDS,
+      maxRounds: configuredMax,
       phase: 'idle',
       paused: false,
       exhausted: false,
@@ -1883,7 +2115,7 @@ function serializeFreeModeStatus(groupId, sessionId) {
   }
   return {
     round: rt.round,
-    maxRounds: rt.maxRounds,
+    maxRounds: configuredMax,
     phase: rt.phase,
     paused: Boolean(rt.paused),
     exhausted: Boolean(rt.exhausted),
@@ -2208,7 +2440,57 @@ function formatIdleDuration(ms) {
 
 function getDefaultIdleTimeoutMs() {
   const envVal = Number(process.env.AGC_IDLE_TIMEOUT_MS);
-  return Number.isFinite(envVal) && envVal > 0 ? envVal : AGY_IDLE_TIMEOUT_MS;
+  return Number.isFinite(envVal) && envVal > 0 ? envVal : CODEX_IDLE_TIMEOUT_MS;
+}
+
+function spawnCodexAppServer(codexBin, cwd = '') {
+  const effectiveCwd = cwd && fs.existsSync(cwd) ? cwd : undefined;
+  const binStr = String(codexBin || 'codex');
+  const needsCmdWrapper =
+    process.platform === 'win32' &&
+    (/\.(cmd|bat)$/i.test(binStr) || !/[\\/]/.test(binStr));
+  const spawnCmd = needsCmdWrapper ? 'cmd.exe' : binStr;
+  const spawnArgs = needsCmdWrapper
+    ? ['/d', '/s', '/c', binStr, 'app-server', '--stdio']
+    : ['app-server', '--stdio'];
+  return spawn(spawnCmd, spawnArgs, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    cwd: effectiveCwd,
+    env: process.env,
+  });
+}
+
+function normalizeCodexUserInputQuestions(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return [];
+  const out = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = rawQuestions[i];
+    if (!q || typeof q !== 'object') continue;
+    const header = String(q.header || '').trim();
+    const qText = String(q.question || '').trim();
+    const fullQuestion = header && qText && !qText.startsWith(header)
+      ? `${header}：${qText}`
+      : (qText || header);
+    if (!fullQuestion) continue;
+    const rawOpts = Array.isArray(q.options) ? q.options : [];
+    const options = rawOpts
+      .map((o) => {
+        if (typeof o === 'string') return o.trim();
+        if (!o || typeof o !== 'object') return '';
+        const label = String(o.label || '').trim();
+        const desc = String(o.description || '').trim();
+        return label && desc ? `${label} — ${desc}` : (label || desc);
+      })
+      .filter((s) => s.length > 0);
+    out.push({
+      id: `qi_${i}`,
+      question: fullQuestion,
+      options,
+      isMultiSelect: false,
+    });
+  }
+  return out;
 }
 
 function execAgy(agyBin, args, options = {}) {
@@ -2442,15 +2724,17 @@ function buildQuestionnairePayload(questions, preambleText, agentName, isDm) {
   };
 }
 
-function runAgyAcpTurn({
-  agyBin,
+function runCodexAppServerTurn({
+  codexBin,
   prompt,
   cwd = '',
   addDirs = [],
-  agentName = '',
+  developerInstructions = '',
   conversationId = null,
   model = '',
   effort = '',
+  ephemeral = false,
+  readOnly = false,
   signal = null,
   idleTimeoutMs = getDefaultIdleTimeoutMs(),
   isUnrestricted = null,
@@ -2479,29 +2763,18 @@ function runAgyAcpTurn({
 
     const effectiveCwd = cwd && fs.existsSync(cwd) ? cwd : '';
     const sessionCwd = effectiveCwd || process.cwd();
-    const acpArgs = ['acp'];
+    const writableRoots = [];
     const seenDirs = new Set();
-    for (const d of addDirs || []) {
+    for (const d of [sessionCwd, ...(addDirs || [])]) {
       if (!d || !fs.existsSync(d)) continue;
-      const key = normalizePathKey(d);
+      const resolved = path.resolve(d);
+      const key = normalizePathKey(resolved);
       if (seenDirs.has(key)) continue;
       seenDirs.add(key);
-      acpArgs.push('--add-dir', d);
-    }
-    if (agentName) {
-      acpArgs.push('--agent', agentName);
+      writableRoots.push(resolved);
     }
 
-    const isBatchWrapper =
-      process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(agyBin || ''));
-    const spawnCmd = isBatchWrapper ? 'cmd.exe' : agyBin;
-    const spawnArgs = isBatchWrapper ? ['/c', agyBin, ...acpArgs] : acpArgs;
-    const child = spawn(spawnCmd, spawnArgs, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      cwd: effectiveCwd || undefined,
-      env: process.env,
-    });
+    const child = spawnCodexAppServer(codexBin, effectiveCwd);
 
     let settled = false;
     let timedOut = false;
@@ -2509,7 +2782,8 @@ function runAgyAcpTurn({
     let idleTimer = null;
     let forceKillTimer = null;
     let waitingPermissionCount = 0;
-    let activeSessionId = conversationId || null;
+    let activeThreadId = conversationId || null;
+    let activeTurnId = null;
     let stderr = '';
     let stdoutBuf = '';
     let nextRpcId = 1;
@@ -2525,6 +2799,15 @@ function runAgyAcpTurn({
     const createdPaths = [];
     const editedPaths = [];
     const seenToolFiles = new Set();
+    const deltaSeenItemIds = new Set();
+
+    let resolveTurnDone = null;
+    let rejectTurnDone = null;
+    const turnDonePromise = new Promise((res, rej) => {
+      resolveTurnDone = res;
+      rejectTurnDone = rej;
+    });
+    turnDonePromise.catch(() => {});
 
     const hasUnclosedBlockTag = (str) => {
       const opens = (str.match(/<group_file\b/gi) || []).length;
@@ -2562,6 +2845,13 @@ function runAgyAcpTurn({
 
     const killChildSafe = (afterKill) => {
       try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.end();
+        }
+      } catch {
+        // ignore
+      }
+      try {
         if (!child.killed) child.kill();
       } catch {
         // ignore
@@ -2584,6 +2874,12 @@ function runAgyAcpTurn({
         entry.reject(err);
       }
       pendingRpc.clear();
+      if (rejectTurnDone) {
+        const rej = rejectTurnDone;
+        rejectTurnDone = null;
+        resolveTurnDone = null;
+        rej(err);
+      }
     };
 
     const finish = (result) => {
@@ -2593,7 +2889,7 @@ function runAgyAcpTurn({
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
-      rejectAllPending(new Error('ACP session ended'));
+      rejectAllPending(new Error('Codex app-server session ended'));
       killChildSafe();
       resolve(result);
     };
@@ -2610,7 +2906,7 @@ function runAgyAcpTurn({
     const rpc = (method, params) =>
       new Promise((res, rej) => {
         if (settled) {
-          rej(new Error('ACP session already settled'));
+          rej(new Error('Codex app-server session already settled'));
           return;
         }
         const id = nextRpcId++;
@@ -2635,7 +2931,7 @@ function runAgyAcpTurn({
             aborted: false,
             stdout: '',
             stderr: `调用超时：连续 ${formatIdleDuration(idleTimeoutMs)} 无任何输出，已终止卡死进程${stderr ? `\n${stderr}` : ''}`,
-            conversation_id: activeSessionId,
+            conversation_id: activeThreadId,
             response: null,
             askQuestion: null,
             textBeforeAsk: '',
@@ -2649,11 +2945,12 @@ function runAgyAcpTurn({
     const onAbort = () => {
       if (settled || aborted) return;
       aborted = true;
-      if (activeSessionId) {
+      if (activeThreadId && activeTurnId) {
         sendJson({
           jsonrpc: '2.0',
-          method: 'session/cancel',
-          params: { sessionId: activeSessionId },
+          id: nextRpcId++,
+          method: 'turn/interrupt',
+          params: { threadId: activeThreadId, turnId: activeTurnId },
         });
       }
       clearTimers();
@@ -2664,7 +2961,7 @@ function runAgyAcpTurn({
           aborted: true,
           stdout: '',
           stderr: '已手动终止',
-          conversation_id: activeSessionId,
+          conversation_id: activeThreadId,
           response: null,
           askQuestion: null,
           textBeforeAsk: '',
@@ -2681,165 +2978,348 @@ function runAgyAcpTurn({
       child.stdin.on('error', () => {});
     }
 
-    const handleSessionUpdate = (u) => {
-      if (!u || typeof u !== 'object') return;
-      const kind = String(u.sessionUpdate || '');
-
-      if (kind === 'agent_thought_chunk') {
-        const msgId = u.messageId ? String(u.messageId) : '';
-        if (msgId && currentStepId && msgId !== currentStepId && currentStepText.trim()) {
-          flushStepProgress();
+    const recordTouchedPath = (filePath, toolNameLower, itemId = '') => {
+      if (!filePath) return;
+      try {
+        onToolFileTouched?.(filePath, toolNameLower);
+      } catch {
+        // ignore
+      }
+      const dedupeKey = `${itemId}::${toolNameLower}::${filePath}`;
+      if (!seenToolFiles.has(dedupeKey)) {
+        seenToolFiles.add(dedupeKey);
+        if (DM_CREATE_TOOLS.has(toolNameLower) || toolNameLower === 'generate_image') {
+          createdPaths.push({ filePath, toolName: toolNameLower });
+        } else if (DM_EDIT_TOOLS.has(toolNameLower)) {
+          editedPaths.push({ filePath, toolName: toolNameLower });
         }
-        if (msgId) currentStepId = msgId;
+      }
+    };
+
+    const handleNotification = (method, params) => {
+      const p = params && typeof params === 'object' ? params : {};
+
+      if (method === 'turn/started') {
+        if (p.turn?.id) {
+          activeTurnId = String(p.turn.id);
+        }
+        return;
+      }
+
+      if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
         if (!sawAskQuestion) {
           onActivity?.({ status: '正在深度思考…', phase: 'thinking' });
         }
         return;
       }
 
-      if (kind === 'tool_call' || kind === 'tool_call_update') {
-        const toolName = String(u.name || '').trim();
-        const toolNameLower = toolName.toLowerCase();
-        const status = String(u.status || '').toLowerCase();
-        const params = u.args || u.rawInput || null;
-
-        if (toolNameLower === 'ask_question') {
-          const qs = normalizeAskQuestions(params?.questions);
-          if (qs.length > 0) {
-            if (!sawAskQuestion && currentStepText.trim()) {
-              textBeforeAsk = currentStepText.trim();
-            }
-            askQuestion = {
-              toolCallId: String(u.toolCallId || ''),
-              questions: qs,
-            };
-            sawAskQuestion = true;
-            currentStepText = '';
-            onActivity?.({ status: '正在发起问卷…', phase: 'writing' });
-          }
-          return;
-        }
-
-        // Native harness behavior: text emitted alongside a tool call is a mid-turn progress update!
-        if (kind === 'tool_call' || (status !== 'completed' && status !== 'done')) {
+      if (method === 'item/agentMessage/delta') {
+        const itemId = p.itemId ? String(p.itemId) : '';
+        if (itemId && currentStepId && itemId !== currentStepId && currentStepText.trim()) {
           flushStepProgress();
         }
-
-        const desc = describeToolActivity(toolName, params);
-        const touchedFilePath =
-          DM_CREATE_TOOLS.has(toolNameLower) || DM_EDIT_TOOLS.has(toolNameLower)
-            ? extractPathFromToolParams(params)
-            : '';
-        if (touchedFilePath) {
-          try {
-            onToolFileTouched?.(touchedFilePath, toolNameLower);
-          } catch {
-            // ignore
-          }
+        if (itemId) {
+          currentStepId = itemId;
+          deltaSeenItemIds.add(itemId);
         }
-        if (status === 'completed' || status === 'done') {
-          onActivity?.({ status: desc.done, phase: 'thinking' });
-          const filePath = touchedFilePath || extractPathFromToolParams(params);
-          if (filePath) {
-            const dedupeKey = `${u.toolCallId || ''}::${toolNameLower}::${filePath}`;
-            if (!seenToolFiles.has(dedupeKey)) {
-              seenToolFiles.add(dedupeKey);
-              if (DM_CREATE_TOOLS.has(toolNameLower)) {
-                createdPaths.push({ filePath, toolName: toolNameLower });
-              } else if (DM_EDIT_TOOLS.has(toolNameLower)) {
-                editedPaths.push({ filePath, toolName: toolNameLower });
-              }
-            }
+        const delta = String(p.delta || '');
+        if (delta) {
+          if (!sawAskQuestion) {
+            currentStepText += delta;
+            onActivity?.({ status: '正在撰写回复…', phase: 'writing' });
           }
-        } else if (status === 'failed' || status === 'error') {
-          onActivity?.({ status: `${toolName || '工具'} 执行异常，正在调整…`, phase: 'thinking' });
-        } else {
-          onActivity?.({ status: desc.active, phase: 'tool' });
+          responseText += delta;
         }
         return;
       }
 
-      if (kind === 'agent_message_chunk') {
-        const msgId = u.messageId ? String(u.messageId) : '';
-        if (msgId && currentStepId && msgId !== currentStepId && currentStepText.trim()) {
-          flushStepProgress();
-        }
-        if (msgId) currentStepId = msgId;
-        const chunkText = u.content?.type === 'text' ? String(u.content.text || '') : '';
-        if (chunkText) {
+      if (method === 'item/started') {
+        const item = p.item && typeof p.item === 'object' ? p.item : null;
+        if (!item) return;
+        const type = String(item.type || '');
+        if (type === 'reasoning') {
+          if (currentStepText.trim()) flushStepProgress();
           if (!sawAskQuestion) {
-            currentStepText += chunkText;
-            onActivity?.({ status: '正在撰写回复…', phase: 'writing' });
+            onActivity?.({ status: '正在深度思考…', phase: 'thinking' });
           }
-          responseText += chunkText;
+        } else if (type === 'agentMessage') {
+          const itemId = item.id ? String(item.id) : '';
+          if (itemId && currentStepId && itemId !== currentStepId && currentStepText.trim()) {
+            flushStepProgress();
+          }
+          if (itemId) currentStepId = itemId;
+        } else if (type === 'commandExecution') {
+          flushStepProgress();
+          const desc = describeToolActivity('run_command', { command: item.command || '' });
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        } else if (type === 'fileChange') {
+          flushStepProgress();
+          const firstPath = Array.isArray(item.changes) && item.changes[0]?.path ? item.changes[0].path : '';
+          const desc = describeToolActivity('edit_file', { path: firstPath });
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        } else if (type === 'webSearch') {
+          flushStepProgress();
+          const desc = describeToolActivity('search_web', { query: item.query || '' });
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        } else if (type === 'imageView') {
+          flushStepProgress();
+          const desc = describeToolActivity('read_file', { path: item.path || '' });
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        } else if (type === 'imageGeneration') {
+          flushStepProgress();
+          onActivity?.({ status: '正在生成图片…', phase: 'tool' });
+        } else if (type === 'mcpToolCall' || type === 'dynamicToolCall') {
+          flushStepProgress();
+          const toolName = String(item.tool || '').trim();
+          const desc = describeToolActivity(toolName, item.arguments || null);
+          onActivity?.({ status: desc.active, phase: 'tool' });
+        } else if (type === 'collabAgentToolCall' || type === 'subAgentActivity') {
+          flushStepProgress();
+          onActivity?.({ status: '正在委派子任务…', phase: 'tool' });
+        }
+        return;
+      }
+
+      if (method === 'item/completed') {
+        const item = p.item && typeof p.item === 'object' ? p.item : null;
+        if (!item) return;
+        const type = String(item.type || '');
+        const itemId = item.id ? String(item.id) : '';
+
+        if (type === 'agentMessage') {
+          if (itemId && !deltaSeenItemIds.has(itemId) && typeof item.text === 'string' && item.text) {
+            if (currentStepId && itemId !== currentStepId && currentStepText.trim()) {
+              flushStepProgress();
+            }
+            currentStepId = itemId;
+            if (!sawAskQuestion) {
+              currentStepText += item.text;
+            }
+            responseText += item.text;
+          }
+          if (!sawAskQuestion && Array.isArray(item.questions) && item.questions.length > 0) {
+            const qs = normalizeCodexUserInputQuestions(item.questions);
+            if (qs.length > 0) {
+              if (currentStepText.trim()) {
+                textBeforeAsk = currentStepText.trim();
+              }
+              askQuestion = { toolCallId: itemId, questions: qs };
+              sawAskQuestion = true;
+              currentStepText = '';
+            }
+          }
+        } else if (type === 'commandExecution') {
+          const failed = String(item.status || '').toLowerCase() === 'failed';
+          onActivity?.({
+            status: failed ? '命令执行异常，正在调整…' : '命令执行完成，正在继续…',
+            phase: 'thinking',
+          });
+        } else if (type === 'fileChange') {
+          if (Array.isArray(item.changes)) {
+            for (const ch of item.changes) {
+              const kindType = String(ch?.kind?.type || 'update').toLowerCase();
+              const fp = String(ch?.kind?.move_path || ch?.path || '').trim();
+              if (!fp || kindType === 'delete') continue;
+              const toolNameLower = kindType === 'add' ? 'write_file' : 'edit_file';
+              recordTouchedPath(fp, toolNameLower, itemId);
+            }
+          }
+          onActivity?.({ status: '文件修改完成，正在继续…', phase: 'thinking' });
+        } else if (type === 'imageGeneration') {
+          if (item.savedPath) {
+            recordTouchedPath(String(item.savedPath), 'generate_image', itemId);
+          }
+          onActivity?.({ status: '图片生成完成，正在继续…', phase: 'thinking' });
+        } else if (type === 'webSearch') {
+          onActivity?.({ status: '联网搜索完成，正在整理…', phase: 'thinking' });
+        } else if (type === 'mcpToolCall' || type === 'dynamicToolCall') {
+          const toolName = String(item.tool || '').trim();
+          const toolNameLower = toolName.toLowerCase();
+          const desc = describeToolActivity(toolName, item.arguments || null);
+          const touchedPath = extractPathFromToolParams(item.arguments || null);
+          if (touchedPath && (DM_CREATE_TOOLS.has(toolNameLower) || DM_EDIT_TOOLS.has(toolNameLower))) {
+            recordTouchedPath(touchedPath, toolNameLower, itemId);
+          }
+          onActivity?.({ status: desc.done, phase: 'thinking' });
+        }
+        return;
+      }
+
+      if (method === 'turn/completed') {
+        if (resolveTurnDone) {
+          const res = resolveTurnDone;
+          resolveTurnDone = null;
+          rejectTurnDone = null;
+          res(p.turn || { status: 'completed', items: [] });
         }
       }
     };
 
+    const askUserPermission = async ({ toolCall, options }) => {
+      if (typeof onPermissionRequest !== 'function') return null;
+      waitingPermissionCount++;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      onActivity?.({ status: '等待你的权限确认…', phase: 'queued' });
+      try {
+        const chosen = await onPermissionRequest({ toolCall, options });
+        if (!settled && !aborted && chosen) {
+          onActivity?.({ status: '已收到权限确认，正在继续…', phase: 'tool' });
+        }
+        return chosen;
+      } catch {
+        return null;
+      } finally {
+        waitingPermissionCount = Math.max(0, waitingPermissionCount - 1);
+        resetIdleTimer();
+      }
+    };
+
     const handleServerRequest = async (msg) => {
-      if (msg.method === 'session/request_permission') {
-        const params = msg.params || {};
-        const options = Array.isArray(params.options) ? params.options : [];
-        const toolCall = params.toolCall || null;
+      const params = msg.params || {};
+      const unrestrictedNow = Boolean(typeof isUnrestricted === 'function' && isUnrestricted());
 
-        if (typeof isUnrestricted === 'function' && isUnrestricted()) {
-          const autoOptId = pickAutoApproveOptionId(options);
+      if (msg.method === 'item/commandExecution/requestApproval') {
+        if (unrestrictedNow) {
+          sendJson({ jsonrpc: '2.0', id: msg.id, result: { decision: 'acceptForSession' } });
+          return;
+        }
+        const chosen = await askUserPermission({
+          toolCall: {
+            name: 'run_command',
+            title: params.reason || '执行终端命令',
+            args: { command: params.command || '', cwd: params.cwd || '' },
+          },
+          options: [
+            { optionId: 'accept', name: '允许一次', kind: 'allow_once' },
+            { optionId: 'acceptForSession', name: '本会话允许', kind: 'allow_always' },
+            { optionId: 'decline', name: '拒绝', kind: 'reject_once' },
+          ],
+        });
+        if (settled || aborted) return;
+        sendJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { decision: chosen || 'decline' },
+        });
+        return;
+      }
+
+      if (msg.method === 'item/fileChange/requestApproval') {
+        if (unrestrictedNow) {
+          sendJson({ jsonrpc: '2.0', id: msg.id, result: { decision: 'acceptForSession' } });
+          return;
+        }
+        const chosen = await askUserPermission({
+          toolCall: {
+            name: 'edit_file',
+            title: params.reason || '修改文件',
+            args: { path: params.grantRoot || sessionCwd },
+          },
+          options: [
+            { optionId: 'accept', name: '允许一次', kind: 'allow_once' },
+            { optionId: 'acceptForSession', name: '本会话允许', kind: 'allow_always' },
+            { optionId: 'decline', name: '拒绝', kind: 'reject_once' },
+          ],
+        });
+        if (settled || aborted) return;
+        sendJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { decision: chosen || 'decline' },
+        });
+        return;
+      }
+
+      if (msg.method === 'item/permissions/requestApproval') {
+        if (unrestrictedNow) {
           sendJson({
             jsonrpc: '2.0',
             id: msg.id,
-            result: autoOptId
-              ? { outcome: { outcome: 'selected', optionId: autoOptId } }
-              : { outcome: { outcome: 'cancelled' } },
+            result: { permissions: params.permissions || {}, scope: 'session' },
           });
           return;
         }
+        const chosen = await askUserPermission({
+          toolCall: {
+            name: 'request_permissions',
+            title: params.reason || '申请额外权限',
+            args: { cwd: params.cwd || '', permissions: params.permissions || {} },
+          },
+          options: [
+            { optionId: 'allow_once', name: '本次允许', kind: 'allow_once' },
+            { optionId: 'allow_always', name: '本会话允许', kind: 'allow_always' },
+            { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
+          ],
+        });
+        if (settled || aborted) return;
+        const allowed = chosen === 'allow_once' || chosen === 'allow_always';
+        sendJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            permissions: allowed ? params.permissions || {} : {},
+            scope: chosen === 'allow_always' ? 'session' : 'turn',
+          },
+        });
+        return;
+      }
 
-        if (typeof onPermissionRequest !== 'function') {
-          const denyOpt =
-            options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always') ||
-            options[options.length - 1];
-          sendJson({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: denyOpt
-              ? { outcome: { outcome: 'selected', optionId: denyOpt.optionId } }
-              : { outcome: { outcome: 'cancelled' } },
-          });
+      if (msg.method === 'execCommandApproval' || msg.method === 'applyPatchApproval') {
+        if (unrestrictedNow) {
+          sendJson({ jsonrpc: '2.0', id: msg.id, result: { decision: 'approved_for_session' } });
           return;
         }
+        const isCmd = msg.method === 'execCommandApproval';
+        const chosen = await askUserPermission({
+          toolCall: {
+            name: isCmd ? 'run_command' : 'edit_file',
+            title: params.reason || (isCmd ? '执行终端命令' : '修改文件'),
+            args: isCmd
+              ? { command: Array.isArray(params.command) ? params.command.join(' ') : String(params.command || '') }
+              : { path: params.grantRoot || sessionCwd },
+          },
+          options: [
+            { optionId: 'approved', name: '允许一次', kind: 'allow_once' },
+            { optionId: 'approved_for_session', name: '本会话允许', kind: 'allow_always' },
+            { optionId: 'denied', name: '拒绝', kind: 'reject_once' },
+          ],
+        });
+        if (settled || aborted) return;
+        sendJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { decision: chosen || 'denied' },
+        });
+        return;
+      }
 
-        waitingPermissionCount++;
-        if (idleTimer) {
-          clearTimeout(idleTimer);
-          idleTimer = null;
-        }
-        onActivity?.({ status: '等待你的权限确认…', phase: 'queued' });
-        try {
-          const chosenOptionId = await onPermissionRequest({ toolCall, options });
-          if (settled || aborted) return;
-          if (chosenOptionId) {
-            sendJson({
-              jsonrpc: '2.0',
-              id: msg.id,
-              result: { outcome: { outcome: 'selected', optionId: chosenOptionId } },
-            });
-            onActivity?.({ status: '已收到权限确认，正在继续…', phase: 'tool' });
-          } else {
-            sendJson({
-              jsonrpc: '2.0',
-              id: msg.id,
-              result: { outcome: { outcome: 'cancelled' } },
-            });
+      if (msg.method === 'item/tool/requestUserInput') {
+        const qs = normalizeCodexUserInputQuestions(params.questions);
+        if (qs.length > 0) {
+          if (!sawAskQuestion && currentStepText.trim()) {
+            textBeforeAsk = currentStepText.trim();
           }
-        } catch {
+          askQuestion = {
+            toolCallId: String(params.itemId || ''),
+            questions: qs,
+          };
+          sawAskQuestion = true;
+          currentStepText = '';
+          onActivity?.({ status: '正在发起问卷…', phase: 'writing' });
+        }
+        sendJson({ jsonrpc: '2.0', id: msg.id, result: { answers: {} } });
+        const targetThread = params.threadId || activeThreadId;
+        const targetTurn = params.turnId || activeTurnId;
+        if (targetThread && targetTurn) {
           sendJson({
             jsonrpc: '2.0',
-            id: msg.id,
-            result: { outcome: { outcome: 'cancelled' } },
+            id: nextRpcId++,
+            method: 'turn/interrupt',
+            params: { threadId: targetThread, turnId: targetTurn },
           });
-        } finally {
-          waitingPermissionCount = Math.max(0, waitingPermissionCount - 1);
-          resetIdleTimer();
         }
         return;
       }
@@ -2867,8 +3347,8 @@ function runAgyAcpTurn({
         }
         if (msg.method && msg.id !== undefined) {
           handleServerRequest(msg);
-        } else if (msg.method === 'session/update' && msg.params?.update) {
-          handleSessionUpdate(msg.params.update);
+        } else if (msg.method) {
+          handleNotification(msg.method, msg.params);
         } else if (msg.id !== undefined && pendingRpc.has(msg.id)) {
           const entry = pendingRpc.get(msg.id);
           pendingRpc.delete(msg.id);
@@ -2889,7 +3369,7 @@ function runAgyAcpTurn({
         aborted,
         stdout: '',
         stderr: err.message,
-        conversation_id: activeSessionId,
+        conversation_id: activeThreadId,
         response: null,
         askQuestion: null,
         textBeforeAsk: '',
@@ -2907,7 +3387,7 @@ function runAgyAcpTurn({
           aborted: true,
           stdout: '',
           stderr: '已手动终止',
-          conversation_id: activeSessionId,
+          conversation_id: activeThreadId,
           response: null,
           askQuestion: null,
           textBeforeAsk: '',
@@ -2921,8 +3401,8 @@ function runAgyAcpTurn({
         timedOut,
         aborted: false,
         stdout: '',
-        stderr: stderr || `ACP 进程意外退出 (exit=${code})`,
-        conversation_id: activeSessionId,
+        stderr: stderr || `Codex app-server 进程意外退出 (exit=${code})`,
+        conversation_id: activeThreadId,
         response: null,
         askQuestion: null,
         textBeforeAsk: '',
@@ -2936,103 +3416,107 @@ function runAgyAcpTurn({
     (async () => {
       try {
         const initRes = await rpc('initialize', {
-          protocolVersion: 1,
-          clientCapabilities: {},
+          clientInfo: {
+            name: 'agent-group-chat',
+            title: 'Agent Group Chat',
+            version: '1.0.0',
+          },
+          capabilities: { experimentalApi: true },
         });
         if (initRes?.error) {
-          throw new Error(initRes.error.message || 'ACP initialize failed');
+          throw new Error(initRes.error.message || 'Codex app-server initialize failed');
         }
-
-        let sessRes = null;
-        if (conversationId) {
-          const resumeRes = await rpc('session/resume', {
-            sessionId: conversationId,
-            cwd: sessionCwd,
-            mcpServers: [],
-          });
-          if (!resumeRes?.error && (resumeRes?.result?.sessionId || resumeRes?.result?.session_id)) {
-            sessRes = resumeRes;
-          }
-        }
-        if (!sessRes) {
-          sessRes = await rpc('session/new', {
-            cwd: sessionCwd,
-            mcpServers: [],
-          });
-        }
-        if (sessRes?.error) {
-          throw new Error(sessRes.error.message || 'ACP session/new failed');
-        }
-        activeSessionId = sessRes.result?.sessionId || sessRes.result?.session_id || activeSessionId;
-        if (!activeSessionId) {
-          throw new Error('ACP did not return a sessionId');
-        }
+        sendJson({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
         const cleanModel = isValidModelId(model) ? String(model).trim() : '';
         const cleanEffort = String(effort || '').trim().toLowerCase();
-        const configOptions = Array.isArray(sessRes.result?.configOptions)
-          ? sessRes.result.configOptions
-          : [];
-        const availableModels = Array.isArray(sessRes.result?.models?.availableModels)
-          ? sessRes.result.models.availableModels
-          : [];
+        const unrestrictedAtStart = Boolean(
+          typeof isUnrestricted === 'function' && isUnrestricted(),
+        );
+        const approvalPolicy = readOnly || unrestrictedAtStart ? 'never' : 'on-request';
+        const sandbox = readOnly
+          ? 'read-only'
+          : unrestrictedAtStart
+            ? 'danger-full-access'
+            : 'workspace-write';
+        const sandboxPolicy = readOnly
+          ? { type: 'readOnly', networkAccess: false }
+          : unrestrictedAtStart
+            ? { type: 'dangerFullAccess' }
+            : { type: 'workspaceWrite', writableRoots, networkAccess: true };
+        const devInstr = developerInstructions && String(developerInstructions).trim()
+          ? String(developerInstructions).trim()
+          : null;
 
-        if (cleanModel) {
-          const modelOpt = configOptions.find((c) => c.id === 'model');
-          const modelValues = Array.isArray(modelOpt?.options)
-            ? modelOpt.options.map((o) => o.value)
-            : [];
-          if (modelValues.includes(cleanModel)) {
-            await rpc('session/set_config_option', {
-              sessionId: activeSessionId,
-              configId: 'model',
-              value: cleanModel,
-            });
-          } else {
-            const directVariant = availableModels.find((m) => m.modelId === cleanModel);
-            if (directVariant) {
-              await rpc('session/set_model', {
-                sessionId: activeSessionId,
-                modelId: cleanModel,
-              });
-            } else if (Array.isArray(cachedModels)) {
-              const fam = cachedModels.find(
-                (f) => f.id === cleanModel || Object.values(f.variants || {}).includes(cleanModel),
-              );
-              if (fam && modelValues.includes(fam.id)) {
-                await rpc('session/set_config_option', {
-                  sessionId: activeSessionId,
-                  configId: 'model',
-                  value: fam.id,
-                });
-              }
-            }
+        let threadRes = null;
+        if (conversationId && !ephemeral) {
+          const resumeRes = await rpc('thread/resume', {
+            threadId: conversationId,
+            cwd: sessionCwd,
+            model: cleanModel || null,
+            approvalPolicy,
+            sandbox,
+            developerInstructions: devInstr,
+          });
+          if (!resumeRes?.error && resumeRes?.result?.thread?.id) {
+            threadRes = resumeRes;
           }
         }
-
-        if (cleanEffort && EFFORT_LEVELS.includes(cleanEffort)) {
-          const effortOpt = configOptions.find(
-            (c) => c.id === 'thought_level' || c.category === 'thought_level',
-          );
-          const effortValues = Array.isArray(effortOpt?.options)
-            ? effortOpt.options.map((o) => o.value)
-            : [];
-          if (effortValues.includes(cleanEffort)) {
-            await rpc('session/set_config_option', {
-              sessionId: activeSessionId,
-              configId: effortOpt.id,
-              value: cleanEffort,
-            });
-          }
+        if (!threadRes) {
+          threadRes = await rpc('thread/start', {
+            cwd: sessionCwd,
+            model: cleanModel || null,
+            approvalPolicy,
+            sandbox,
+            developerInstructions: devInstr,
+            ephemeral: Boolean(ephemeral),
+          });
+        }
+        if (threadRes?.error) {
+          throw new Error(threadRes.error.message || 'Codex thread/start failed');
+        }
+        activeThreadId = threadRes.result?.thread?.id || activeThreadId;
+        if (!activeThreadId) {
+          throw new Error('Codex app-server did not return a thread id');
         }
 
         onActivity?.({ status: '正在理解消息并思考…', phase: 'thinking' });
-        const promptRes = await rpc('session/prompt', {
-          sessionId: activeSessionId,
-          prompt: [{ type: 'text', text: prompt }],
-        });
-        if (promptRes?.error) {
-          throw new Error(promptRes.error.message || 'ACP session/prompt failed');
+        const turnStartParams = {
+          threadId: activeThreadId,
+          input: [{ type: 'text', text: prompt }],
+          cwd: sessionCwd,
+          model: cleanModel || null,
+          effort: cleanEffort && EFFORT_LEVELS.includes(cleanEffort) ? cleanEffort : null,
+          approvalPolicy,
+          sandboxPolicy,
+        };
+        const turnRes = await rpc('turn/start', turnStartParams);
+        if (turnRes?.error) {
+          throw new Error(turnRes.error.message || 'Codex turn/start failed');
+        }
+        if (turnRes.result?.turn?.id) {
+          activeTurnId = String(turnRes.result.turn.id);
+        }
+
+        const completedTurn = await turnDonePromise;
+        const turnStatus = String(completedTurn?.status || 'completed').toLowerCase();
+
+        if (!sawAskQuestion && turnStatus === 'failed') {
+          const errMsg =
+            completedTurn?.error?.message ||
+            completedTurn?.error?.additionalDetails ||
+            'Codex turn failed';
+          throw new Error(errMsg);
+        }
+
+        if (!currentStepText.trim() && Array.isArray(completedTurn?.items)) {
+          const lastAgentItem = [...completedTurn.items]
+            .reverse()
+            .find((it) => it && it.type === 'agentMessage' && typeof it.text === 'string' && it.text.trim());
+          if (lastAgentItem && !sawAskQuestion) {
+            currentStepText = lastAgentItem.text;
+            if (!responseText) responseText = lastAgentItem.text;
+          }
         }
 
         finish({
@@ -3041,7 +3525,7 @@ function runAgyAcpTurn({
           aborted: false,
           stdout: '',
           stderr,
-          conversation_id: activeSessionId,
+          conversation_id: ephemeral ? null : activeThreadId,
           response: sawAskQuestion ? '' : currentStepText.trim(),
           fullResponse: responseText,
           hadProgressMessages: hasFlushedProgress,
@@ -3057,8 +3541,8 @@ function runAgyAcpTurn({
             timedOut,
             aborted,
             stdout: '',
-            stderr: (err && err.message) || stderr || 'ACP 调用失败',
-            conversation_id: activeSessionId,
+            stderr: (err && err.message) || stderr || 'Codex 调用失败',
+            conversation_id: ephemeral ? null : activeThreadId,
             response: null,
             askQuestion: null,
             textBeforeAsk: '',
@@ -3071,44 +3555,101 @@ function runAgyAcpTurn({
   });
 }
 
-function parseAgyModelsList(stdout) {
-  const families = new Map();
-  const lines = String(stdout || '').split(/\r?\n/);
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || !line.includes('\t')) continue;
-    const parts = line.split('\t');
-    const id = (parts[0] || '').trim();
-    const label = (parts[1] || id).trim();
-    if (!id || id.startsWith('Fetching')) continue;
+function queryCodexModelsList(idleTimeoutMs = CODEX_MODELS_IDLE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const child = spawnCodexAppServer(resolveCodexBinary(), '');
+    let settled = false;
+    let stdoutBuf = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      resolve({ ok: false, models: [], error: '获取 Codex 模型列表超时' });
+    }, idleTimeoutMs);
 
-    const idMatch = id.match(/^(.+)-(none|low|medium|high|xhigh|max)$/i);
-    const labelMatch = label.match(/^(.+?)\s*\((None|Low|Medium|High|XHigh|Max)\)$/i);
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (child.stdin && !child.stdin.destroyed) child.stdin.end(); } catch {}
+      try { if (!child.killed) child.kill(); } catch {}
+      resolve(result);
+    };
 
-    if (idMatch && labelMatch) {
-      const baseId = idMatch[1];
-      const effort = idMatch[2].toLowerCase();
-      const baseLabel = labelMatch[1].trim();
-      let fam = families.get(baseId);
-      if (!fam) {
-        fam = { id: baseId, label: baseLabel, efforts: [], variants: {} };
-        families.set(baseId, fam);
-      }
-      if (!fam.efforts.includes(effort)) {
-        fam.efforts.push(effort);
-      }
-      fam.variants[effort] = id;
-    } else {
-      if (!families.has(id)) {
-        families.set(id, { id, label, efforts: [], variants: {} });
-      }
-    }
-  }
+    const sendJson = (obj) => {
+      if (settled || !child.stdin || child.stdin.destroyed) return;
+      try {
+        child.stdin.write(JSON.stringify(obj) + '\n');
+      } catch {}
+    };
 
-  for (const fam of families.values()) {
-    fam.efforts.sort((a, b) => EFFORT_LEVELS.indexOf(a) - EFFORT_LEVELS.indexOf(b));
-  }
-  return Array.from(families.values());
+    if (child.stdin) child.stdin.on('error', () => {});
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          if (msg.error) {
+            done({ ok: false, models: [], error: msg.error.message || 'initialize failed' });
+            return;
+          }
+          sendJson({ jsonrpc: '2.0', method: 'initialized', params: {} });
+          sendJson({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} });
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            done({ ok: false, models: [], error: msg.error.message || 'model/list failed' });
+            return;
+          }
+          const rawModels = Array.isArray(msg.result?.data) ? msg.result.data : [];
+          const parsed = rawModels
+            .filter((m) => m && !m.hidden && (m.id || m.model))
+            .map((m) => {
+              const id = String(m.id || m.model).trim();
+              const label = String(m.displayName || id).trim();
+              const efforts = Array.isArray(m.supportedReasoningEfforts)
+                ? m.supportedReasoningEfforts
+                    .map((e) => String(e?.reasoningEffort || '').trim().toLowerCase())
+                    .filter((ef) => ef && EFFORT_LEVELS.includes(ef))
+                : [];
+              efforts.sort((a, b) => EFFORT_LEVELS.indexOf(a) - EFFORT_LEVELS.indexOf(b));
+              return { id, label, efforts, variants: {} };
+            });
+          done({ ok: parsed.length > 0, models: parsed, error: parsed.length > 0 ? '' : '未返回可用模型' });
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      done({ ok: false, models: [], error: err.message });
+    });
+    child.on('close', (code) => {
+      done({ ok: false, models: [], error: stderr.trim() || `codex 退出 (exit=${code})` });
+    });
+
+    sendJson({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        clientInfo: { name: 'agent-group-chat', title: 'Agent Group Chat', version: '1.0.0' },
+        capabilities: { experimentalApi: true },
+      },
+    });
+  });
 }
 
 async function fetchAvailableModels(forceRefresh = false) {
@@ -3116,43 +3657,33 @@ async function fetchAvailableModels(forceRefresh = false) {
     return Array.isArray(cachedModels) ? cachedModels : [];
   }
   const now = Date.now();
-  const res = await execAgy(resolveAgyBinary(), ['models'], {
-    idleTimeoutMs: AGY_MODELS_IDLE_TIMEOUT_MS,
-  });
-  if (res.code === 0 && res.stdout) {
-    const parsed = parseAgyModelsList(res.stdout);
-    if (parsed.length > 0) {
-      cachedModels = parsed;
-      cachedModelsAt = now;
-      state.modelCache = { models: parsed, updatedAt: now };
-      saveState();
-      return parsed;
-    }
+  const res = await queryCodexModelsList(CODEX_MODELS_IDLE_TIMEOUT_MS);
+  if (res.ok && res.models.length > 0) {
+    cachedModels = res.models;
+    cachedModelsAt = now;
+    state.modelCache = { models: res.models, updatedAt: now };
+    saveState();
+    return res.models;
   }
   return Array.isArray(cachedModels) ? cachedModels : [];
 }
 
 async function refreshAvailableModels() {
   const now = Date.now();
-  const res = await execAgy(resolveAgyBinary(), ['models'], {
-    idleTimeoutMs: AGY_MODELS_IDLE_TIMEOUT_MS,
-  });
-  if (res.code === 0 && res.stdout) {
-    const parsed = parseAgyModelsList(res.stdout);
-    if (parsed.length > 0) {
-      cachedModels = parsed;
-      cachedModelsAt = now;
-      state.modelCache = { models: parsed, updatedAt: now };
-      saveState();
-      return {
-        models: parsed,
-        updatedAt: now,
-        refreshed: true,
-        refreshFailed: false,
-      };
-    }
+  const res = await queryCodexModelsList(CODEX_MODELS_IDLE_TIMEOUT_MS);
+  if (res.ok && res.models.length > 0) {
+    cachedModels = res.models;
+    cachedModelsAt = now;
+    state.modelCache = { models: res.models, updatedAt: now };
+    saveState();
+    return {
+      models: res.models,
+      updatedAt: now,
+      refreshed: true,
+      refreshFailed: false,
+    };
   }
-  const errText = (res.stderr || res.stdout || '未获取到模型列表').trim();
+  const errText = (res.error || '未获取到模型列表').trim();
   return {
     models: Array.isArray(cachedModels) ? cachedModels : [],
     updatedAt: cachedModelsAt || 0,
@@ -3160,6 +3691,16 @@ async function refreshAvailableModels() {
     refreshFailed: true,
     error: errText.slice(0, 200),
   };
+}
+
+function pickFreeModeBidModel() {
+  if (Array.isArray(cachedModels) && cachedModels.length > 0) {
+    const exact = cachedModels.find((m) => m.id === FREE_MODE_BID_MODEL);
+    if (exact) return exact.id;
+    const fast = cachedModels.find((m) => /luna|mini|spark/i.test(m.id));
+    if (fast) return fast.id;
+  }
+  return FREE_MODE_BID_MODEL;
 }
 
 function resolveModelAndEffortArgs(modelId, effort) {
@@ -3512,25 +4053,37 @@ async function evaluateFreeModeBid({ member, agentDef, group, session, isUserIni
     .filter(Boolean)
     .join('\n');
 
-  const agyBin = resolveAgyBinary();
-  const res = await execAgy(
-    agyBin,
-    [
-      '-p',
-      bidPrompt,
-      '--model',
-      FREE_MODE_BID_MODEL,
-      '--output-format',
-      'json',
-      '--disable-slash-commands',
-    ],
-    { signal, idleTimeoutMs: 30000 },
-  );
+  const codexBin = resolveCodexBinary();
+  let res = await runCodexAppServerTurn({
+    codexBin,
+    prompt: bidPrompt,
+    model: pickFreeModeBidModel(),
+    effort: 'low',
+    ephemeral: true,
+    readOnly: true,
+    signal,
+    idleTimeoutMs: 30000,
+    isUnrestricted: () => true,
+  });
+  if (res.code !== 0 && !res.aborted && !res.timedOut) {
+    res = await runCodexAppServerTurn({
+      codexBin,
+      prompt: bidPrompt,
+      model: '',
+      effort: 'low',
+      ephemeral: true,
+      readOnly: true,
+      signal,
+      idleTimeoutMs: 30000,
+      isUnrestricted: () => true,
+    });
+  }
   if (res.aborted || res.timedOut || res.code !== 0) {
     return { agentName: member.name, want: false, priority: 1, reason: '' };
   }
-  const outer = parseAgyJsonOutput(res.stdout);
-  const innerText = typeof outer?.response === 'string' ? outer.response : res.stdout;
+  const innerText = typeof res.response === 'string' && res.response.trim()
+    ? res.response
+    : (res.fullResponse || res.stdout || '');
   const parsed = parseBidJsonFromText(innerText);
   if (!parsed || typeof parsed !== 'object') {
     return { agentName: member.name, want: false, priority: 1, reason: '' };
@@ -3713,7 +4266,7 @@ async function runAgentReply(
 
   if (relevantMessages.length === 0) return;
 
-  const agyBin = resolveAgyBinary();
+  const codexBin = resolveCodexBinary();
   const groupFilesDir = getGroupFilesDir(groupId);
   const effectiveWorkspaceDir =
     group.workspaceDir && fs.existsSync(group.workspaceDir) ? group.workspaceDir : '';
@@ -3820,25 +4373,25 @@ async function runAgentReply(
     }
   };
 
-  const tryRun = async (useNativeAgentFlag) => {
+  const tryRun = async () => {
     const prompt = buildIncrementalPrompt(
       group,
       member,
       memberState,
       relevantMessages,
-      !useNativeAgentFlag,
+      false,
       agentDef,
       reviewContext,
     );
-    return runAgyAcpTurn({
-      agyBin,
+    return runCodexAppServerTurn({
+      codexBin,
       prompt,
       cwd: effectiveWorkspaceDir || '',
       addDirs,
-      agentName: useNativeAgentFlag ? memberName : '',
+      developerInstructions: agentDef?.body || '',
       conversationId: memberState.conversationId || null,
-      model: member.model,
-      effort: member.effort,
+      model: member.model || agentDef?.defaultModel || '',
+      effort: member.effort || agentDef?.defaultEffort || '',
       signal,
       isUnrestricted: () => Boolean(state.groups.find((x) => x.id === groupId)?.unrestrictedMode),
       onActivity: (act) => {
@@ -3871,27 +4424,7 @@ async function runAgentReply(
   } else if (circuit.open) {
     circuitBlocked = true;
   } else {
-    res = await tryRun(!memberState.fallbackMode);
-
-    if (
-      res.code !== 0 &&
-      !res.timedOut &&
-      !res.aborted &&
-      !memberState.fallbackMode &&
-      !memberState.conversationId
-    ) {
-      const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
-      if (
-        combined.includes('agent') ||
-        combined.includes('unknown') ||
-        combined.includes('not found') ||
-        combined.includes('mainagent')
-      ) {
-        memberState.fallbackMode = true;
-        setGroupAgentActivity(groupId, sessionId, memberName, '正在切换兼容模式重试…', 'thinking');
-        res = await tryRun(false);
-      }
-    }
+    res = await tryRun();
   }
 
   const currentGroup = state.groups.find((g) => g.id === groupId);
@@ -4322,7 +4855,7 @@ async function runAgentReply(
       (parsed && (parsed.error || parsed.message)) ||
       (res?.stderr || '').trim() ||
       (res?.stdout || '').trim() ||
-      `agy 进程退出，错误码 ${res?.code}`;
+      `codex 进程退出，错误码 ${res?.code}`;
     const cbNote = cb.opened
       ? `\n（已连续失败 ${cb.consecutiveFailures} 次，已触发熔断冷却 ${Math.round(cb.cooldownMs / 1000)} 秒）`
       : '';
@@ -5090,7 +5623,7 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
   const session = (dm.sessions || []).find((s) => s.id === sessionId);
   if (!session) return;
 
-  const agyBin = resolveAgyBinary();
+  const codexBin = resolveCodexBinary();
   const sessionFilesDir = getDmSessionFilesDir(dmId, sessionId);
   const effectiveWorkspaceDir =
     session.workspaceDir && fs.existsSync(session.workspaceDir) ? session.workspaceDir : '';
@@ -5148,17 +5681,17 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
     }
   };
 
-  const tryRun = async (useNativeAgentFlag) => {
-    const prompt = buildDmPrompt(dm, session, userText, !useNativeAgentFlag, agentDef);
-    return runAgyAcpTurn({
-      agyBin,
+  const tryRun = async () => {
+    const prompt = buildDmPrompt(dm, session, userText, false, agentDef);
+    return runCodexAppServerTurn({
+      codexBin,
       prompt,
       cwd: effectiveWorkspaceDir || '',
       addDirs: extraDirs,
-      agentName: useNativeAgentFlag ? dm.agentName : '',
+      developerInstructions: agentDef?.body || '',
       conversationId: session.conversationId || null,
-      model: session.model,
-      effort: session.effort,
+      model: session.model || agentDef?.defaultModel || '',
+      effort: session.effort || agentDef?.defaultEffort || '',
       signal,
       isUnrestricted: () => Boolean((state.dms || []).find((x) => x.id === dmId)?.unrestrictedMode),
       onActivity: (act) => {
@@ -5190,27 +5723,7 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
   } else if (circuit.open) {
     circuitBlocked = true;
   } else {
-    res = await tryRun(!session.fallbackMode);
-
-    if (
-      res.code !== 0 &&
-      !res.timedOut &&
-      !res.aborted &&
-      !session.fallbackMode &&
-      !session.conversationId
-    ) {
-      const combined = `${res.stderr}\n${res.stdout}`.toLowerCase();
-      if (
-        combined.includes('agent') ||
-        combined.includes('unknown') ||
-        combined.includes('not found') ||
-        combined.includes('mainagent')
-      ) {
-        session.fallbackMode = true;
-        setDmSessionActivity(dmId, sessionId, '正在切换兼容模式重试…', 'thinking');
-        res = await tryRun(false);
-      }
-    }
+    res = await tryRun();
   }
 
   const currentDm = (state.dms || []).find((d) => d.id === dmId);
@@ -5476,7 +5989,7 @@ async function runDmReply(dmId, sessionId, userText, signal = null) {
       (parsed && parsed.error) ||
       (res?.stderr || '').trim() ||
       (res?.stdout || '').trim() ||
-      `agy 进程退出，错误码 ${res?.code}`;
+      `codex 进程退出，错误码 ${res?.code}`;
     const cbNote = cb.opened
       ? `\n（已连续失败 ${cb.consecutiveFailures} 次，已触发熔断冷却 ${Math.round(cb.cooldownMs / 1000)} 秒）`
       : '';
@@ -5770,6 +6283,7 @@ function getPublicState() {
       workspaceDir: activeGroup.workspaceDir || '',
       unrestrictedMode: Boolean(activeGroup.unrestrictedMode),
       freeMode: Boolean(activeGroup.freeMode),
+      freeModeMaxRounds: getGroupFreeModeMaxRounds(activeGroup),
       freeModeStatus: serializeFreeModeStatus(activeGroup.id, activeGroupSession.id),
       announcement: activeGroup.announcement || '',
       activeSessionId: activeGroupSession.id,
@@ -5806,14 +6320,20 @@ function getPublicState() {
     availableModels: Array.isArray(cachedModels) ? cachedModels : [],
     modelsUpdatedAt: cachedModelsAt || 0,
     avatarColors: AVATAR_COLORS,
-    agentsDir: path.join(os.homedir(), '.gemini', 'config', 'agents'),
+    agentsDir: path.join(getCodexHome(), 'agents'),
     defaultWorkspaceDir: process.cwd(),
   };
 }
 
 function readAppHtml() {
-  const htmlPath = process.env.GROUP_CHAT_APP_HTML || path.join(__dirname, 'ui', 'dist', 'app.html');
-  return fs.readFileSync(htmlPath, 'utf8');
+  if (process.env.GROUP_CHAT_APP_HTML) {
+    return fs.readFileSync(process.env.GROUP_CHAT_APP_HTML, 'utf8');
+  }
+  const direct = path.join(__dirname, 'ui', 'dist', 'app.html');
+  if (fs.existsSync(direct)) {
+    return fs.readFileSync(direct, 'utf8');
+  }
+  return fs.readFileSync(path.join(__dirname, '..', 'ui', 'dist', 'app.html'), 'utf8');
 }
 
 const server = new Server(
@@ -5874,10 +6394,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: { type: 'object', properties: {} },
       _meta: {
         ui: { resourceUri: APP_URI },
-        'com.google.antigravity/ui': {
+        'openai/ui': {
           entrypoints: [
             { type: 'global', title: 'Agent Group' },
-            { type: 'aux_pane', title: 'Agent Group' },
+            { type: 'thread', title: 'Agent Group' },
           ],
         },
       },
@@ -6279,7 +6799,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'gc_list_models',
       title: 'List available models and reasoning effort levels',
-      description: 'Internal app tool to fetch available models from local agy CLI.',
+      description: 'Internal app tool to fetch available models from local Codex CLI.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -6449,7 +6969,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'gc_respond_permission',
       title: 'Respond to an agent tool permission request',
-      description: 'Internal app tool to allow or deny a pending ACP tool permission request.',
+      description: 'Internal app tool to allow or deny a pending Codex tool permission request.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -6506,7 +7026,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'gc_free_mode_control',
       title: 'Pause or continue free discussion relay',
-      description: 'Internal app tool to pause an active free discussion relay or continue for another 6 rounds.',
+      description: 'Internal app tool to pause an active free discussion relay or continue for another configured round budget.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -6515,6 +7035,20 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           action: { type: 'string', enum: ['pause', 'continue'] },
         },
         required: ['action'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    {
+      name: 'gc_update_free_mode_config',
+      title: 'Update free discussion mode settings',
+      description: 'Internal app tool to update free discussion mode parameters (e.g. max autonomous relay rounds without human input).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          groupId: { type: 'string' },
+          maxRounds: { type: 'number' },
+        },
+        required: ['maxRounds'],
       },
       _meta: { ui: { visibility: ['app'] } },
     },
@@ -8011,7 +8545,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         role: 'system',
         sender: 'system',
         text: enabled
-          ? `已开启自由讨论模式（带 @ 直接唤起对应成员；不带 @ 则举手摇色子轮流接力，最多 ${FREE_MODE_MAX_ROUNDS} 轮）`
+          ? `已开启自由讨论模式（带 @ 直接唤起对应成员；不带 @ 则举手摇色子轮流接力，最多 ${getGroupFreeModeMaxRounds(group)} 轮）`
           : '已关闭自由讨论模式（恢复常规群聊模式）',
         timestamp: now,
       });
@@ -8071,6 +8605,52 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
 
     throw new Error(`Unsupported free mode action: ${action}`);
+  }
+
+  if (name === 'gc_update_free_mode_config') {
+    const group = getGroup(args.groupId);
+    const rawNum = Number(args.maxRounds);
+    if (
+      !Number.isFinite(rawNum) ||
+      !Number.isInteger(rawNum) ||
+      rawNum < FREE_MODE_MIN_ROUNDS ||
+      rawNum > FREE_MODE_MAX_ROUNDS_LIMIT
+    ) {
+      throw new Error(
+        `最大接力轮数需为 ${FREE_MODE_MIN_ROUNDS}～${FREE_MODE_MAX_ROUNDS_LIMIT} 之间的整数`,
+      );
+    }
+    const prev = getGroupFreeModeMaxRounds(group);
+    group.freeModeMaxRounds = rawNum;
+    for (const s of group.sessions || []) {
+      const rt = freeModeRuntimeBySession.get(getFreeModeKey(group.id, s.id));
+      if (rt) {
+        rt.maxRounds = rawNum;
+        if (rt.exhausted && rt.round < rawNum) {
+          rt.exhausted = false;
+          rt.phase = 'paused';
+          rt.statusText = `最大接力轮数已调整为 ${rawNum} 轮（点击可继续）`;
+        }
+      }
+    }
+    if (prev !== rawNum) {
+      const now = Date.now();
+      const activeSession = getGroupSession(group);
+      activeSession.messages.push({
+        id: `m_${now}_${Math.random().toString(36).slice(2, 8)}`,
+        role: 'system',
+        sender: 'system',
+        text: `已调整自由讨论参数：无人类插话最大接力轮数设为 ${rawNum} 轮`,
+        timestamp: now,
+      });
+      activeSession.updatedAt = now;
+      group.updatedAt = now;
+    }
+    saveState();
+    return {
+      content: [{ type: 'text', text: `Updated freeModeMaxRounds=${rawNum}` }],
+      structuredContent: getPublicState(),
+    };
   }
 
   if (name === 'gc_set_notifications_enabled') {

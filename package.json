@@ -5,7 +5,9 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "build:ui": "node ui/build.mjs"
+    "build:ui": "node ui/build.mjs",
+    "build:server": "esbuild server.mjs --bundle --platform=node --target=node20 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/server.mjs",
+    "build": "npm run build:ui && npm run build:server"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1"
